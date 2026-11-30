@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+httpx
+requests
+websockets
+python-dotenv
+yfinance
+pandas

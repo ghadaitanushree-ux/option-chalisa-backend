@@ -1,0 +1,3884 @@
+import asyncio
+from collections import deque
+import contextvars
+import csv
+from datetime import datetime, timedelta, time as dt_time
+import gzip
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import time
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+from urllib.parse import quote, unquote, urlencode
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
+import httpx
+from pydantic import BaseModel, Field
+
+try:
+    import yfinance as yf
+except Exception:
+    yf = None
+
+load_dotenv()
+
+IST = ZoneInfo("Asia/Kolkata")
+MARKET_OPEN_TIME = dt_time(9, 15)
+MARKET_CLOSE_TIME = dt_time(15, 30)
+
+UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+UPSTOX_BASE_URL = "https://api.upstox.com/v2"
+UPSTOX_V3_BASE_URL = "https://api.upstox.com/v3"
+UPSTOX_OAUTH_DIALOG_URL = "https://api.upstox.com/v2/login/authorization/dialog"
+UPSTOX_OAUTH_TOKEN_URL = "https://api.upstox.com/v2/login/authorization/token"
+UPSTOX_NSE_CSV_GZ_URL = (
+    "https://assets.upstox.com/market-quote/instruments/exchange/NSE.csv.gz"
+)
+
+_UPSTOX_TOKEN_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "_UPSTOX_TOKEN_CTX", default=None
+)
+
+_raw_allowed_origins = os.getenv("ALLOWED_ORIGINS", "*").strip()
+ALLOWED_ORIGINS: List[str] = [
+    origin.strip().rstrip("/")
+    for origin in _raw_allowed_origins.split(",")
+    if origin.strip()
+] or ["*"]
+if "*" in ALLOWED_ORIGINS:
+    ALLOWED_ORIGINS = ["*"]
+
+app = FastAPI(title="OPTION CHALISA Live Backend + OI Alert Engine + Scanner")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials="*" not in ALLOWED_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+FNO_INDICES: List[Dict[str, Any]] = [
+    {
+        "symbol": "NIFTY",
+        "name": "NIFTY 50",
+        "segment": "INDEX",
+        "instrument_key": "NSE_INDEX|Nifty 50",
+        "lot_size": 65,
+        "strike_step": 50,
+    },
+    {
+        "symbol": "BANKNIFTY",
+        "name": "NIFTY BANK",
+        "segment": "INDEX",
+        "instrument_key": "NSE_INDEX|Nifty Bank",
+        "lot_size": 30,
+        "strike_step": 100,
+    },
+    {
+        "symbol": "FINNIFTY",
+        "name": "NIFTY FIN SERVICE",
+        "segment": "INDEX",
+        "instrument_key": "NSE_INDEX|Nifty Fin Service",
+        "lot_size": 65,
+        "strike_step": 50,
+    },
+    {
+        "symbol": "MIDCPNIFTY",
+        "name": "NIFTY MID SELECT",
+        "segment": "INDEX",
+        "instrument_key": "NSE_INDEX|NIFTY MID SELECT",
+        "lot_size": 120,
+        "strike_step": 25,
+    },
+    {
+        "symbol": "NIFTYNXT50",
+        "name": "NIFTY NEXT 50",
+        "segment": "INDEX",
+        "instrument_key": "NSE_INDEX|Nifty Next 50",
+        "lot_size": 25,
+        "strike_step": 100,
+    },
+    {
+        "symbol": "SENSEX",
+        "name": "BSE SENSEX",
+        "segment": "INDEX",
+        "instrument_key": "BSE_INDEX|SENSEX",
+        "lot_size": 20,
+        "strike_step": 100,
+    },
+]
+
+# Safety-net seed only used if NSE.csv.gz sync has not succeeded yet
+SEED_FNO_STOCKS: List[Dict[str, Any]] = [
+    {
+        "symbol": "RELIANCE",
+        "name": "Reliance Industries",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE002A01018",
+        "lot_size": 500,
+        "strike_step": 10,
+    },
+    {
+        "symbol": "HDFCBANK",
+        "name": "HDFC Bank",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE040A01034",
+        "lot_size": 550,
+        "strike_step": 10,
+    },
+    {
+        "symbol": "ICICIBANK",
+        "name": "ICICI Bank",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE090A01021",
+        "lot_size": 700,
+        "strike_step": 10,
+    },
+    {
+        "symbol": "INFY",
+        "name": "Infosys",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE009A01021",
+        "lot_size": 400,
+        "strike_step": 20,
+    },
+    {
+        "symbol": "TCS",
+        "name": "Tata Consultancy Services",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE467B01029",
+        "lot_size": 175,
+        "strike_step": 25,
+    },
+    {
+        "symbol": "SBIN",
+        "name": "State Bank of India",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE062A01020",
+        "lot_size": 750,
+        "strike_step": 5,
+    },
+    {
+        "symbol": "AXISBANK",
+        "name": "Axis Bank",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE238A01034",
+        "lot_size": 625,
+        "strike_step": 10,
+    },
+    {
+        "symbol": "KOTAKBANK",
+        "name": "Kotak Mahindra Bank",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE237A01028",
+        "lot_size": 400,
+        "strike_step": 20,
+    },
+    {
+        "symbol": "LT",
+        "name": "Larsen & Toubro",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE018A01030",
+        "lot_size": 175,
+        "strike_step": 25,
+    },
+    {
+        "symbol": "ITC",
+        "name": "ITC Limited",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE154A01025",
+        "lot_size": 1600,
+        "strike_step": 2.5,
+    },
+    {
+        "symbol": "BHARTIARTL",
+        "name": "Bharti Airtel",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE397D01024",
+        "lot_size": 475,
+        "strike_step": 10,
+    },
+    {
+        "symbol": "BAJFINANCE",
+        "name": "Bajaj Finance",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE296A01024",
+        "lot_size": 125,
+        "strike_step": 50,
+    },
+    {
+        "symbol": "TATAMOTORS",
+        "name": "Tata Motors",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE155A01022",
+        "lot_size": 550,
+        "strike_step": 10,
+    },
+    {
+        "symbol": "TATASTEEL",
+        "name": "Tata Steel",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE081A01020",
+        "lot_size": 5500,
+        "strike_step": 2.5,
+    },
+    {
+        "symbol": "SUNPHARMA",
+        "name": "Sun Pharma",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE044A01036",
+        "lot_size": 350,
+        "strike_step": 10,
+    },
+    {
+        "symbol": "MARUTI",
+        "name": "Maruti Suzuki",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE585B01010",
+        "lot_size": 50,
+        "strike_step": 100,
+    },
+    {
+        "symbol": "M&M",
+        "name": "Mahindra & Mahindra",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE101A01026",
+        "lot_size": 200,
+        "strike_step": 25,
+    },
+    {
+        "symbol": "NTPC",
+        "name": "NTPC",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE733E01010",
+        "lot_size": 1500,
+        "strike_step": 5,
+    },
+    {
+        "symbol": "POWERGRID",
+        "name": "Power Grid",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE752E01010",
+        "lot_size": 1900,
+        "strike_step": 2.5,
+    },
+    {
+        "symbol": "ONGC",
+        "name": "ONGC",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE213A01029",
+        "lot_size": 1925,
+        "strike_step": 2.5,
+    },
+    {
+        "symbol": "ADANIENT",
+        "name": "Adani Enterprises",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE423A01024",
+        "lot_size": 300,
+        "strike_step": 25,
+    },
+    {
+        "symbol": "ADANIPORTS",
+        "name": "Adani Ports",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE742F01042",
+        "lot_size": 400,
+        "strike_step": 10,
+    },
+    {
+        "symbol": "HCLTECH",
+        "name": "HCL Technologies",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE860A01027",
+        "lot_size": 350,
+        "strike_step": 20,
+    },
+    {
+        "symbol": "WIPRO",
+        "name": "Wipro",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE075A01022",
+        "lot_size": 1500,
+        "strike_step": 5,
+    },
+    {
+        "symbol": "TITAN",
+        "name": "Titan Company",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE280A01028",
+        "lot_size": 175,
+        "strike_step": 25,
+    },
+    {
+        "symbol": "ASIANPAINT",
+        "name": "Asian Paints",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE021A01026",
+        "lot_size": 200,
+        "strike_step": 25,
+    },
+    {
+        "symbol": "ULTRACEMCO",
+        "name": "UltraTech Cement",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE481G01011",
+        "lot_size": 50,
+        "strike_step": 100,
+    },
+    {
+        "symbol": "JSWSTEEL",
+        "name": "JSW Steel",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE019A01038",
+        "lot_size": 675,
+        "strike_step": 10,
+    },
+    {
+        "symbol": "HINDALCO",
+        "name": "Hindalco",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE038A01020",
+        "lot_size": 700,
+        "strike_step": 5,
+    },
+    {
+        "symbol": "TRENT",
+        "name": "Trent",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE849A01020",
+        "lot_size": 100,
+        "strike_step": 50,
+    },
+    {
+        "symbol": "BEL",
+        "name": "Bharat Electronics",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE263A01024",
+        "lot_size": 1425,
+        "strike_step": 5,
+    },
+    {
+        "symbol": "HAL",
+        "name": "Hindustan Aeronautics",
+        "segment": "STOCK",
+        "instrument_key": "NSE_EQ|INE066F01020",
+        "lot_size": 150,
+        "strike_step": 50,
+    },
+]
+
+FNO_STOCKS: List[Dict[str, Any]] = [dict(x) for x in SEED_FNO_STOCKS]
+SYMBOL_MAP: Dict[str, Dict[str, Any]] = {
+    item["symbol"]: item for item in (FNO_INDICES + FNO_STOCKS)
+}
+FO_SYMBOL_KEY_MAP: Dict[str, str] = {}
+_FNO_SYNC_LOCK = asyncio.Lock()
+_FNO_LAST_SYNC_TS = 0.0
+_FNO_SYNC_SUCCESS = False
+_FNO_SYNC_INTERVAL_SEC = 6 * 3600.0
+
+# --- Shared Pooled HTTP Client ---
+_SHARED_CLIENT: Optional[httpx.AsyncClient] = None
+_CLIENT_LOCK = asyncio.Lock()
+
+# --- OI Drop Alert Engine State ---
+MIN_OI_DROP_DEFAULT = 100_000
+MAX_OI_DROP_DEFAULT = 10_000_000
+OI_HISTORY: Deque[Dict[str, Any]] = deque(maxlen=250)
+LAST_TICK_OI: Dict[str, float] = {}
+ALERT_COOLDOWN: Dict[str, datetime] = {}
+ALERT_CLIENTS: Set[WebSocket] = set()
+
+# --- Scanner & Candle Cache + Upstox Rate Limit Guard ---
+SCANNER_CACHE: Dict[Tuple[str, str, str], Tuple[float, List[Dict[str, Any]]]] = {}
+SCANNER_CACHE_TTL_SEC = 120.0
+SCANNER_CONCURRENCY = 6
+SCANNER_BATCH_SIZE = 18
+SCANNER_RUN_TIMEOUT_SEC = 45.0
+_ACTIVE_SCANNER_RUNS = 0
+
+CANDLE_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+CANDLE_API_RESPONSE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_CANDLE_INFLIGHT: Dict[str, asyncio.Future] = {}
+FREE_CANDLE_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+FREE_SCANNER_CACHE: Dict[Tuple[str, str], Tuple[float, List[Dict[str, Any]]]] = {}
+_FREE_CANDLE_INFLIGHT: Dict[str, asyncio.Future] = {}
+MAX_CANDLE_CACHE_ENTRIES = 2500
+
+UPSTOX_GLOBAL_CONCURRENCY = 6
+WARMUP_CONCURRENCY = 2
+_UPSTOX_MIN_GAP_SEC = 0.05
+_UPSTOX_RATE_LIMIT_BACKOFFS = (1.5, 3.0, 6.0)
+_UPSTOX_LAST_REQ_TS = 0.0
+_UPSTOX_COOLDOWN_UNTIL = 0.0
+_UPSTOX_SYNC_PRIMITIVES: Dict[int, Tuple[asyncio.Semaphore, asyncio.Lock]] = {}
+_YFINANCE_SEMAPHORE_BY_LOOP: Dict[int, asyncio.Semaphore] = {}
+
+
+def _get_upstox_rate_guards() -> Tuple[asyncio.Semaphore, asyncio.Lock]:
+    loop = asyncio.get_running_loop()
+    loop_id = id(loop)
+    pair = _UPSTOX_SYNC_PRIMITIVES.get(loop_id)
+    if pair is None:
+        pair = (asyncio.Semaphore(UPSTOX_GLOBAL_CONCURRENCY), asyncio.Lock())
+        _UPSTOX_SYNC_PRIMITIVES.clear()
+        _UPSTOX_SYNC_PRIMITIVES[loop_id] = pair
+    return pair
+
+
+def _get_candle_cache_ttl(norm_iv: str) -> float:
+    if norm_iv in ("1m", "3m"):
+        return 60.0
+    if norm_iv in ("5m", "15m", "30m", "1H", "2H", "4H"):
+        return 120.0
+    if norm_iv == "1D":
+        return 600.0
+    if norm_iv in ("1W", "1M"):
+        return 900.0
+    return 120.0
+
+
+def _prune_cache_if_needed(cache_dict: Dict[Any, Tuple[float, Any]], ttl_default: float = 120.0) -> None:
+    if len(cache_dict) <= MAX_CANDLE_CACHE_ENTRIES:
+        return
+    now_ts = time.monotonic()
+    expired = [k for k, (ts, _) in cache_dict.items() if (now_ts - ts) > ttl_default]
+    for k in expired:
+        cache_dict.pop(k, None)
+    if len(cache_dict) > MAX_CANDLE_CACHE_ENTRIES:
+        oldest = sorted(cache_dict.items(), key=lambda kv: kv[1][0])
+        for k, _ in oldest[: len(cache_dict) - MAX_CANDLE_CACHE_ENTRIES]:
+            cache_dict.pop(k, None)
+
+
+async def get_http_client() -> httpx.AsyncClient:
+    global _SHARED_CLIENT
+    if _SHARED_CLIENT is not None and not _SHARED_CLIENT.is_closed:
+        return _SHARED_CLIENT
+    async with _CLIENT_LOCK:
+        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+            limits = httpx.Limits(
+                max_connections=30,
+                max_keepalive_connections=20,
+                keepalive_expiry=30.0,
+            )
+            timeout = httpx.Timeout(22.0, connect=6.0, read=22.0, pool=10.0)
+            _SHARED_CLIENT = httpx.AsyncClient(limits=limits, timeout=timeout)
+    return _SHARED_CLIENT
+
+
+async def close_http_client() -> None:
+    global _SHARED_CLIENT
+    if _SHARED_CLIENT is not None and not _SHARED_CLIENT.is_closed:
+        await _SHARED_CLIENT.aclose()
+        _SHARED_CLIENT = None
+
+
+_OPTION_CONTRACT_RE = re.compile(r"(?:\d(?:\.\d+)?|[\s_-])(CE|PE)$")
+_DERIVATIVE_SUFFIX_RE = re.compile(
+    r"(?:\d{2,4}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC).*|"
+    r"\d{2}[OND1-9]\d{2}\d+(?:\.\d+)?(?:CE|PE)$|\d+(?:\.\d+)?(?:CE|PE)$|FUT(?:STK|IDX)?$)"
+)
+_CLEAN_EQUITY_SYMBOL_RE = re.compile(
+    r"^(?=.*[A-Z])[A-Z0-9](?:[A-Z0-9&-]{0,18}[A-Z0-9])?$"
+)
+
+
+def _rebuild_symbol_map() -> None:
+    global SYMBOL_MAP
+    SYMBOL_MAP = {item["symbol"]: item for item in (FNO_INDICES + FNO_STOCKS)}
+
+
+def _is_clean_equity_ticker(sym: str, index_names: Set[str]) -> bool:
+    if not sym or sym in index_names:
+        return False
+    if " " in sym or "\t" in sym:
+        return False
+    if not _CLEAN_EQUITY_SYMBOL_RE.match(sym):
+        return False
+    if _OPTION_CONTRACT_RE.search(sym):
+        return False
+    if _DERIVATIVE_SUFFIX_RE.search(sym):
+        return False
+    return True
+
+
+def _clean_underlying_candidate(raw: str, index_names: Set[str]) -> str:
+    val = str(raw or "").strip().upper()
+    if not val:
+        return ""
+    if " " in val:
+        val = val.split()[0].strip()
+    m = re.match(
+        r"^([A-Z0-9&-]+?)(?:[\s_-]*(?:\d{2,4}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC).*|"
+        r"\d{4}-.*|\d{2}[OND1-9]\d{2}\d+(?:\.\d+)?(?:CE|PE)$|\d+(?:\.\d+)?(?:CE|PE)$|FUT(?:STK|IDX)?$))",
+        val,
+    )
+    cand = (m.group(1) if m else val).strip(" -_")
+    return cand if _is_clean_equity_ticker(cand, index_names) else ""
+
+
+def _extract_underlying_symbol(row: Dict[str, Any], index_names: Set[str]) -> str:
+    for field in ("underlying_symbol", "asset_symbol", "symbol"):
+        raw = str(row.get(field) or "").strip().upper()
+        if raw in index_names:
+            return ""
+        cand = _clean_underlying_candidate(raw, index_names)
+        if cand:
+            return cand
+
+    tsym = str(row.get("tradingsymbol") or "").strip().upper()
+    if tsym:
+        first_tok = tsym.split()[0] if " " in tsym else tsym
+        if first_tok in index_names:
+            return ""
+        cand = _clean_underlying_candidate(tsym, index_names)
+        if cand:
+            return cand
+
+    name = str(row.get("name") or "").strip().upper()
+    if name and " " not in name and name not in index_names:
+        cand = _clean_underlying_candidate(name, index_names)
+        if cand:
+            return cand
+    return ""
+
+
+async def sync_fno_stocks_from_upstox(force: bool = False) -> None:
+    """Dynamically syncs active NSE F&O stocks from Upstox NSE.csv.gz."""
+    global FNO_STOCKS, FO_SYMBOL_KEY_MAP, _FNO_LAST_SYNC_TS, _FNO_SYNC_SUCCESS
+    now_ts = time.monotonic()
+    if (
+        not force
+        and _FNO_SYNC_SUCCESS
+        and (now_ts - _FNO_LAST_SYNC_TS) < _FNO_SYNC_INTERVAL_SEC
+    ):
+        return
+
+    async with _FNO_SYNC_LOCK:
+        now_ts = time.monotonic()
+        if (
+            not force
+            and _FNO_SYNC_SUCCESS
+            and (now_ts - _FNO_LAST_SYNC_TS) < _FNO_SYNC_INTERVAL_SEC
+        ):
+            return
+
+        try:
+            client = await get_http_client()
+            resp = await client.get(UPSTOX_NSE_CSV_GZ_URL, timeout=30.0)
+            resp.raise_for_status()
+
+            raw_bytes = gzip.decompress(resp.content)
+            text_stream = io.StringIO(raw_bytes.decode("utf-8", errors="replace"))
+            reader = csv.DictReader(text_stream)
+
+            index_names: Set[str] = {x["symbol"].upper() for x in FNO_INDICES} | {
+                "NIFTY",
+                "NIFTY50",
+                "NIFTY 50",
+                "BANKNIFTY",
+                "NIFTYBANK",
+                "FINNIFTY",
+                "CNXFINANCE",
+                "MIDCPNIFTY",
+                "NIFTYMIDCAP",
+                "NIFTYNXT50",
+                "NIFTYNEXT50",
+                "SENSEX",
+                "SENSEX50",
+                "BANKEX",
+                "NIFTYIT",
+                "INDIAVIX",
+                "INDIA VIX",
+            }
+
+            fno_candidate_lots: Dict[str, int] = {}
+            fno_fut_lots: Dict[str, int] = {}
+            eq_key_map: Dict[str, str] = {}
+            eq_name_map: Dict[str, str] = {}
+            next_fo_key_map: Dict[str, str] = {}
+
+            for row in reader:
+                exch = str(row.get("exchange") or "").strip().upper()
+                seg = str(row.get("segment") or "").strip().upper()
+                inst_type = str(row.get("instrument_type") or "").strip().upper()
+                opt_type = str(row.get("option_type") or "").strip().upper()
+                ikey = str(row.get("instrument_key") or "").strip()
+                tsym = str(row.get("tradingsymbol") or "").strip().upper()
+                name = str(row.get("name") or tsym).strip()
+                lot_raw = row.get("lot_size")
+
+                if (
+                    exch == "NSE_INDEX"
+                    or seg == "NSE_INDEX"
+                    or ikey.startswith("NSE_INDEX|")
+                    or inst_type in ("INDEX", "IDX")
+                ):
+                    if tsym:
+                        index_names.add(tsym)
+                    if name:
+                        index_names.add(name.upper())
+                    continue
+
+                is_eq_row = (
+                    exch == "NSE_EQ"
+                    or seg == "NSE_EQ"
+                    or ikey.startswith("NSE_EQ|")
+                ) and inst_type in ("", "EQ", "EQUITY")
+                is_clean_equity_isin = (
+                    ikey.startswith("NSE_EQ|")
+                    and not ikey.startswith("NSE_EQ|IN0")
+                    and not ikey.startswith("NSE_EQ|INF")
+                )
+                if (
+                    is_eq_row
+                    and is_clean_equity_isin
+                    and _is_clean_equity_ticker(tsym, index_names)
+                ):
+                    eq_key_map[tsym] = ikey
+                    if name:
+                        eq_name_map[tsym] = name
+
+                is_fo_contract = (
+                    exch == "NSE_FO"
+                    or "FO" in seg
+                    or ikey.startswith("NSE_FO|")
+                    or inst_type in ("FUT", "OPT", "FUTSTK", "OPTSTK", "FUTIDX", "OPTIDX")
+                )
+                if not is_fo_contract:
+                    continue
+
+                if (
+                    tsym
+                    and ikey.startswith("NSE_FO|")
+                    and (
+                        opt_type in ("CE", "PE")
+                        or inst_type in ("OPTSTK", "OPTIDX", "OPT", "CE", "PE")
+                        or _OPTION_CONTRACT_RE.search(tsym)
+                    )
+                ):
+                    next_fo_key_map[tsym] = ikey
+                    compact_tsym = re.sub(r"\s+", "", tsym)
+                    if compact_tsym:
+                        next_fo_key_map[compact_tsym] = ikey
+
+                # Strictly exclude index/currency/volatility derivatives from FNO_STOCKS
+                if inst_type in (
+                    "FUTIDX",
+                    "OPTIDX",
+                    "FUTIVX",
+                    "OPTIVX",
+                    "FUTCUR",
+                    "OPTCUR",
+                    "FUTIRD",
+                    "OPTIRD",
+                    "INDEX",
+                    "IDX",
+                ):
+                    continue
+                if inst_type and inst_type not in ("FUTSTK", "OPTSTK", "FUT", "OPT", "CE", "PE"):
+                    continue
+
+                underlying = _extract_underlying_symbol(row, index_names)
+                if not underlying:
+                    continue
+
+                if underlying not in fno_candidate_lots:
+                    fno_candidate_lots[underlying] = 0
+                try:
+                    lot_val = int(float(lot_raw)) if lot_raw else 0
+                except Exception:
+                    lot_val = 0
+
+                if lot_val > 0:
+                    if inst_type in ("FUTSTK", "FUT") and underlying not in fno_fut_lots:
+                        fno_fut_lots[underlying] = lot_val
+                    if fno_candidate_lots[underlying] <= 0:
+                        fno_candidate_lots[underlying] = lot_val
+
+            # Require verified NSE_EQ equity match whenever NSE_EQ rows were parsed
+            if eq_key_map:
+                fno_symbols = {
+                    sym
+                    for sym in fno_candidate_lots
+                    if sym in eq_key_map and _is_clean_equity_ticker(sym, index_names)
+                }
+            else:
+                fno_symbols = {
+                    sym
+                    for sym in fno_candidate_lots
+                    if _is_clean_equity_ticker(sym, index_names)
+                }
+
+            if next_fo_key_map:
+                FO_SYMBOL_KEY_MAP = next_fo_key_map
+
+            if not fno_symbols:
+                print(
+                    f"FNO_SYNC_WARN: 0 clean F&O equity symbols parsed; keeping current {len(FNO_STOCKS)} stocks."
+                )
+                return
+
+            existing_by_sym = {x["symbol"]: dict(x) for x in FNO_STOCKS}
+            synced_list: List[Dict[str, Any]] = []
+
+            for sym in sorted(fno_symbols):
+                prev = existing_by_sym.get(sym)
+                resolved_key = eq_key_map.get(sym) or (
+                    prev["instrument_key"]
+                    if prev and prev.get("instrument_key")
+                    else f"NSE_EQ|{sym}"
+                )
+                resolved_lot = (
+                    fno_fut_lots.get(sym)
+                    or fno_candidate_lots.get(sym)
+                    or (prev.get("lot_size") if prev else None)
+                    or 1
+                )
+                resolved_name = eq_name_map.get(sym) or (
+                    prev.get("name") if prev and prev.get("name") else sym
+                )
+                resolved_step = prev.get("strike_step", 10) if prev else 10
+
+                synced_list.append(
+                    {
+                        "symbol": sym,
+                        "name": resolved_name,
+                        "segment": "STOCK",
+                        "instrument_key": resolved_key,
+                        "lot_size": resolved_lot,
+                        "strike_step": resolved_step,
+                    }
+                )
+
+            FNO_STOCKS = synced_list
+            _rebuild_symbol_map()
+            _FNO_LAST_SYNC_TS = time.monotonic()
+            _FNO_SYNC_SUCCESS = True
+            print(f"FNO_UNIVERSE_SYNCED: {len(FNO_STOCKS)} clean F&O stocks loaded.")
+        except Exception as exc:
+            print("FNO_SYNC_ERR:", repr(exc), f"| Active list size: {len(FNO_STOCKS)}")
+
+
+def is_market_open(now_ist: Optional[datetime] = None) -> bool:
+    current = now_ist or datetime.now(IST)
+    if current.weekday() >= 5:
+        return False
+    curr_t = current.time()
+    return MARKET_OPEN_TIME <= curr_t <= MARKET_CLOSE_TIME
+
+
+def resolve_effective_upstox_token(header_token: Optional[str] = None) -> str:
+    if header_token and str(header_token).strip():
+        tok = str(header_token).strip()
+        if tok.lower().startswith("bearer "):
+            tok = tok[7:].strip()
+        if tok:
+            return tok
+    ctx_tok = _UPSTOX_TOKEN_CTX.get()
+    if ctx_tok and str(ctx_tok).strip():
+        tok = str(ctx_tok).strip()
+        if tok.lower().startswith("bearer "):
+            tok = tok[7:].strip()
+        if tok:
+            return tok
+    return os.getenv("UPSTOX_ACCESS_TOKEN", "").strip() or UPSTOX_ACCESS_TOKEN
+
+
+def _token_fingerprint(token: Optional[str]) -> str:
+    tok = str(token or "").strip()
+    if not tok:
+        return "ANON"
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
+
+
+def get_auth_headers(explicit_token: Optional[str] = None) -> Dict[str, str]:
+    token = resolve_effective_upstox_token(explicit_token)
+    if not token:
+        print("[UPSTOX_AUTH_ERROR] Upstox access token is missing or empty")
+        raise HTTPException(
+            status_code=401,
+            detail="Upstox access token is missing (connect Upstox OAuth or configure UPSTOX_ACCESS_TOKEN)",
+        )
+    return {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+
+
+def resolve_symbol(symbol: str) -> Dict[str, Any]:
+    sym = symbol.upper().strip()
+    if sym in SYMBOL_MAP:
+        return SYMBOL_MAP[sym]
+    return {
+        "symbol": sym,
+        "name": sym,
+        "segment": "STOCK",
+        "instrument_key": f"NSE_EQ|{sym}",
+        "lot_size": 1,
+        "strike_step": 10,
+    }
+
+
+async def fetch_upstox_get(
+    client: httpx.AsyncClient, path: str, params: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    global _UPSTOX_LAST_REQ_TS, _UPSTOX_COOLDOWN_UNTIL
+    if path.startswith("http://") or path.startswith("https://"):
+        url = path
+    elif path.startswith("/v3/"):
+        url = f"{UPSTOX_V3_BASE_URL}{path[3:]}"
+    elif path.startswith("/v2/"):
+        url = f"{UPSTOX_BASE_URL}{path[3:]}"
+    else:
+        url = f"{UPSTOX_BASE_URL}{path}"
+    last_err: Optional[Exception] = None
+    upstox_sem, pacing_lock = _get_upstox_rate_guards()
+
+    for attempt in range(4):
+        try:
+            async with upstox_sem:
+                async with pacing_lock:
+                    now_ts = time.monotonic()
+                    if now_ts < _UPSTOX_COOLDOWN_UNTIL:
+                        await asyncio.sleep(_UPSTOX_COOLDOWN_UNTIL - now_ts)
+                        now_ts = time.monotonic()
+                    elapsed = now_ts - _UPSTOX_LAST_REQ_TS
+                    if elapsed < _UPSTOX_MIN_GAP_SEC:
+                        await asyncio.sleep(_UPSTOX_MIN_GAP_SEC - elapsed)
+                    _UPSTOX_LAST_REQ_TS = time.monotonic()
+
+                resp = await client.get(
+                    url, headers=get_auth_headers(), params=params, timeout=22.0
+                )
+
+            if resp.status_code == 200:
+                payload = resp.json()
+                if "/historical-candle" in url:
+                    candles_data = (
+                        payload.get("data", {}).get("candles")
+                        if isinstance(payload, dict)
+                        else None
+                    )
+                    if not candles_data:
+                        short_body = (resp.text or "").strip().replace("\n", " ")[:400]
+                        print(
+                            f"[UPSTOX_EMPTY_CANDLES] url={url} status={resp.status_code} body={short_body}"
+                        )
+                return payload
+
+            short_body = (resp.text or "").strip().replace("\n", " ")[:400]
+            body_lower = short_body.lower()
+            is_rate_limited = resp.status_code == 429 or (
+                resp.status_code in (403, 503)
+                and (
+                    "error 1015" in body_lower
+                    or "1015" in body_lower
+                    or "rate limit" in body_lower
+                )
+            )
+            print(
+                f"[UPSTOX_NON_200] url={url} status={resp.status_code} attempt={attempt + 1} body={short_body}"
+            )
+            if is_rate_limited and attempt < len(_UPSTOX_RATE_LIMIT_BACKOFFS):
+                delay = _UPSTOX_RATE_LIMIT_BACKOFFS[attempt]
+                _UPSTOX_COOLDOWN_UNTIL = max(
+                    _UPSTOX_COOLDOWN_UNTIL, time.monotonic() + delay
+                )
+                print(
+                    f"[UPSTOX_RATE_LIMIT_BACKOFF] url={url} status={resp.status_code} retry_in={delay:.1f}s attempt={attempt + 1}"
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            if resp.status_code in (502, 503, 504) and attempt < 3:
+                delay = 1.0 * (attempt + 1)
+                await asyncio.sleep(delay)
+                continue
+
+            raise HTTPException(
+                status_code=resp.status_code,
+                detail=f"Upstox API error ({resp.status_code}): {short_body}",
+            )
+        except httpx.TimeoutException as exc:
+            last_err = exc
+            print(f"[UPSTOX_TIMEOUT] url={url} attempt={attempt + 1} err={repr(exc)}")
+            if attempt < 3:
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            raise
+        except HTTPException:
+            raise
+        except Exception as exc:
+            last_err = exc
+            print(f"[UPSTOX_REQUEST_ERR] url={url} attempt={attempt + 1} err={repr(exc)}")
+            raise
+
+    if last_err:
+        raise last_err
+    raise HTTPException(status_code=504, detail="Upstox request failed after retries")
+
+
+async def resolve_symbol_expiries(
+    client: httpx.AsyncClient, instrument_key: str, requested_expiry: Optional[str]
+) -> Tuple[str, List[str], List[Dict[str, Any]]]:
+    payload = await fetch_upstox_get(
+        client, "/option/contract", params={"instrument_key": instrument_key}
+    )
+    contracts = payload.get("data", [])
+    expiries = sorted({c.get("expiry") for c in contracts if c.get("expiry")})
+    if not expiries:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No active option expiries found for {instrument_key}",
+        )
+
+    if requested_expiry and requested_expiry in expiries:
+        chosen = requested_expiry
+    else:
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        upcoming = [e for e in expiries if e >= today_str]
+        chosen = upcoming[0] if upcoming else expiries[-1]
+
+    expiry_contracts = [c for c in contracts if c.get("expiry") == chosen]
+    return chosen, expiries, expiry_contracts
+
+
+async def fetch_live_spot_and_fut(
+    client: httpx.AsyncClient,
+    meta: Dict[str, Any],
+    contracts: List[Dict[str, Any]],
+    chain_spot: float,
+) -> Tuple[float, Optional[float], Optional[str]]:
+    spot_price = chain_spot
+    fut_price: Optional[float] = None
+    fut_instrument_key: Optional[str] = None
+
+    fut_contracts = [
+        c
+        for c in contracts
+        if str(c.get("instrument_type", "")).upper() in ("FUT", "FUTIDX", "FUTSTK")
+    ]
+    fut_contracts.sort(key=lambda c: str(c.get("expiry", "")))
+    if fut_contracts:
+        fut_instrument_key = fut_contracts[0].get("instrument_key")
+
+    keys_to_fetch: List[str] = []
+    if meta["instrument_key"]:
+        keys_to_fetch.append(meta["instrument_key"])
+    if fut_instrument_key and fut_instrument_key not in keys_to_fetch:
+        keys_to_fetch.append(fut_instrument_key)
+
+    if keys_to_fetch:
+        try:
+            ltp_resp = await fetch_upstox_get(
+                client,
+                "/market-quote/ltp",
+                params={"instrument_key": ",".join(keys_to_fetch)},
+            )
+            ltp_data = ltp_resp.get("data") or {}
+            for _, info in ltp_data.items():
+                ikey = info.get("instrument_token") or info.get("instrument_key")
+                last_p = info.get("last_price")
+                if last_p is None:
+                    continue
+                if ikey == meta["instrument_key"]:
+                    spot_price = float(last_p)
+                elif fut_instrument_key and ikey == fut_instrument_key:
+                    fut_price = float(last_p)
+        except Exception:
+            pass
+
+    return spot_price, fut_price, fut_instrument_key
+
+
+def format_lakhs(val: float) -> str:
+    abs_val = abs(val)
+    if abs_val >= 10_000_000:
+        return f"{abs_val / 10_000_000:.2f} Cr"
+    return f"{abs_val / 100_000:.2f} L"
+
+
+async def broadcast_oi_alert(alert: Dict[str, Any]) -> None:
+    OI_HISTORY.appendleft(alert)
+    dead_clients: List[WebSocket] = []
+    for ws in list(ALERT_CLIENTS):
+        try:
+            await ws.send_json({"type": "OI_DROP_ALERT", "alert": alert})
+        except Exception:
+            dead_clients.append(ws)
+    for dc in dead_clients:
+        ALERT_CLIENTS.discard(dc)
+
+
+async def evaluate_oi_drops(chain_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    now_ist = datetime.now(IST)
+    if not is_market_open(now_ist):
+        return []
+
+    symbol = chain_data["symbol"]
+    expiry = chain_data["expiry"]
+    spot = chain_data["spot_price"]
+    triggered: List[Dict[str, Any]] = []
+
+    for row in chain_data.get("rows", []):
+        strike = row["strike"]
+        for side_label, side_key in (("CE", "call"), ("PE", "put")):
+            leg = row.get(side_key) or {}
+            curr_oi = float(leg.get("oi") or 0)
+            ltp = float(leg.get("ltp") or 0)
+            cache_key = f"{symbol}:{expiry}:{strike}:{side_label}"
+
+            prev_tick_oi = LAST_TICK_OI.get(cache_key)
+            LAST_TICK_OI[cache_key] = curr_oi
+
+            tick_drop = (
+                (prev_tick_oi - curr_oi)
+                if (prev_tick_oi is not None and prev_tick_oi > curr_oi)
+                else 0.0
+            )
+            if tick_drop < MIN_OI_DROP_DEFAULT:
+                continue
+
+            step_bucket = int(tick_drop // 500_000)
+            cool_key = f"{cache_key}:LIVE_SPIKE:{step_bucket}"
+            last_sent = ALERT_COOLDOWN.get(cool_key)
+            if last_sent and (now_ist - last_sent).total_seconds() < 180:
+                continue
+
+            ALERT_COOLDOWN[cool_key] = now_ist
+            alert_obj = {
+                "id": f"{cool_key}:{int(now_ist.timestamp())}",
+                "symbol": symbol,
+                "expiry": expiry,
+                "strike": strike,
+                "option_type": side_label,
+                "ltp": ltp,
+                "spot_price": spot,
+                "current_oi": curr_oi,
+                "oi_drop": tick_drop,
+                "oi_drop_lakhs": round(tick_drop / 100_000.0, 2),
+                "oi_drop_label": format_lakhs(tick_drop),
+                "oi_change_pct": float(leg.get("oi_change_pct") or 0),
+                "mode": "LIVE_SPIKE",
+                "is_over_1cr": tick_drop >= MAX_OI_DROP_DEFAULT,
+                "timestamp": now_ist.strftime("%H:%M:%S"),
+                "iso_time": now_ist.isoformat(),
+                "message": f"{symbol} {int(strike) if float(strike).is_integer() else strike} {side_label}: -{format_lakhs(tick_drop)} live OI unwound (LTP ₹{ltp})",
+            }
+            triggered.append(alert_obj)
+            await broadcast_oi_alert(alert_obj)
+
+    return triggered
+
+
+async def build_live_option_chain(
+    symbol: str, expiry: Optional[str] = None
+) -> Dict[str, Any]:
+    meta = resolve_symbol(symbol)
+    instrument_key = meta["instrument_key"]
+    client = await get_http_client()
+
+    chosen_expiry, all_expiries, expiry_contracts = await resolve_symbol_expiries(
+        client, instrument_key, expiry
+    )
+    chain_resp = await fetch_upstox_get(
+        client,
+        "/option/chain",
+        params={"instrument_key": instrument_key, "expiry_date": chosen_expiry},
+    )
+
+    raw_rows = chain_resp.get("data", [])
+    if not raw_rows:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Upstox returned empty option chain for {meta['symbol']} ({chosen_expiry})",
+        )
+
+    chain_spot = float(raw_rows[0].get("underlying_spot_price") or 0.0)
+    spot_price, fut_price, fut_instrument_key = await fetch_live_spot_and_fut(
+        client, meta, expiry_contracts, chain_spot
+    )
+
+    pcr = float(raw_rows[0].get("pcr") or 0.0)
+    strikes_out: List[Dict[str, Any]] = []
+    total_ce_oi = 0.0
+    total_pe_oi = 0.0
+
+    for row in raw_rows:
+        strike = float(row.get("strike_price", 0))
+        ce = row.get("call_options") or {}
+        pe = row.get("put_options") or {}
+
+        ce_mkt = ce.get("market_data") or {}
+        pe_mkt = pe.get("market_data") or {}
+        ce_grk = ce.get("option_greeks") or {}
+        pe_grk = pe.get("option_greeks") or {}
+
+        ce_oi = float(ce_mkt.get("oi") or 0)
+        ce_prev_oi = float(ce_mkt.get("prev_oi") or 0)
+        pe_oi = float(pe_mkt.get("oi") or 0)
+        pe_prev_oi = float(pe_mkt.get("prev_oi") or 0)
+
+        total_ce_oi += ce_oi
+        total_pe_oi += pe_oi
+
+        ce_oi_chg = ce_oi - ce_prev_oi
+        pe_oi_chg = pe_oi - pe_prev_oi
+
+        strikes_out.append(
+            {
+                "strike": strike,
+                "call": {
+                    "instrument_key": ce.get("instrument_key", ""),
+                    "ltp": float(ce_mkt.get("ltp") or 0),
+                    "close": float(ce_mkt.get("close_price") or 0),
+                    "oi": ce_oi,
+                    "oi_lakhs": round(ce_oi / 100000.0, 2),
+                    "oi_change": ce_oi_chg,
+                    "oi_change_pct": (
+                        round((ce_oi_chg / ce_prev_oi) * 100, 2) if ce_prev_oi else 0.0
+                    ),
+                    "volume": int(ce_mkt.get("volume") or 0),
+                    "iv": round(float(ce_grk.get("iv") or 0), 2),
+                    "delta": round(float(ce_grk.get("delta") or 0), 4),
+                    "theta": round(float(ce_grk.get("theta") or 0), 4),
+                    "gamma": round(float(ce_grk.get("gamma") or 0), 5),
+                    "vega": round(float(ce_grk.get("vega") or 0), 4),
+                    "bid": float(ce_mkt.get("bid_price") or 0),
+                    "ask": float(ce_mkt.get("ask_price") or 0),
+                },
+                "put": {
+                    "instrument_key": pe.get("instrument_key", ""),
+                    "ltp": float(pe_mkt.get("ltp") or 0),
+                    "close": float(pe_mkt.get("close_price") or 0),
+                    "oi": pe_oi,
+                    "oi_lakhs": round(pe_oi / 100000.0, 2),
+                    "oi_change": pe_oi_chg,
+                    "oi_change_pct": (
+                        round((pe_oi_chg / pe_prev_oi) * 100, 2) if pe_prev_oi else 0.0
+                    ),
+                    "volume": int(pe_mkt.get("volume") or 0),
+                    "iv": round(float(pe_grk.get("iv") or 0), 2),
+                    "delta": round(float(pe_grk.get("delta") or 0), 4),
+                    "theta": round(float(pe_grk.get("theta") or 0), 4),
+                    "gamma": round(float(pe_grk.get("gamma") or 0), 5),
+                    "vega": round(float(pe_grk.get("vega") or 0), 4),
+                    "bid": float(pe_mkt.get("bid_price") or 0),
+                    "ask": float(pe_mkt.get("ask_price") or 0),
+                },
+            }
+        )
+
+    strikes_out.sort(key=lambda r: r["strike"])
+
+    if total_ce_oi > 0:
+        pcr = round(total_pe_oi / total_ce_oi, 2)
+
+    now_ist = datetime.now(IST)
+    market_open_flag = is_market_open(now_ist)
+
+    result = {
+        "source": "UPSTOX_LIVE",
+        "symbol": meta["symbol"],
+        "instrument_key": instrument_key,
+        "fut_instrument_key": fut_instrument_key,
+        "spot_price": spot_price,
+        "underlying_spot_price": spot_price,
+        "fut_price": fut_price,
+        "expiry": chosen_expiry,
+        "expiries": all_expiries,
+        "lot_size": meta["lot_size"],
+        "strike_step": meta["strike_step"],
+        "pcr": pcr,
+        "market_open": market_open_flag,
+        "timestamp": now_ist.isoformat(),
+        "rows": strikes_out,
+    }
+
+    if meta["segment"] == "INDEX" and market_open_flag:
+        await evaluate_oi_drops(result)
+
+    return result
+
+
+async def background_index_oi_scanner() -> None:
+    """Scans all F&O indices during NSE market hours (09:15 - 15:30 IST)."""
+    while True:
+        now_ist = datetime.now(IST)
+        token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip() or UPSTOX_ACCESS_TOKEN
+        if token and is_market_open(now_ist):
+            for idx_meta in FNO_INDICES:
+                if not is_market_open():
+                    break
+                try:
+                    await build_live_option_chain(
+                        symbol=idx_meta["symbol"], expiry=None
+                    )
+                except Exception:
+                    pass
+                await asyncio.sleep(0.8)
+            await asyncio.sleep(4.0)
+        else:
+            await asyncio.sleep(15.0)
+
+
+async def _warmup_scanner_daily_cache() -> None:
+    await asyncio.sleep(4.0)
+    await sync_fno_stocks_from_upstox(force=False)
+    token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip() or UPSTOX_ACCESS_TOKEN
+    if not token:
+        return
+    warm_universe = FNO_INDICES + FNO_STOCKS
+    sem = asyncio.Semaphore(WARMUP_CONCURRENCY)
+    auth_aborted = False
+
+    async def _warm_tf(tf_label: str, pace_sleep: float) -> int:
+        nonlocal auth_aborted
+        warmed = 0
+        norm_tf = _normalize_tf(tf_label)
+
+        async def _one(meta: Dict[str, Any]) -> None:
+            nonlocal auth_aborted, warmed
+            if auth_aborted:
+                return
+            while _ACTIVE_SCANNER_RUNS > 0 and not auth_aborted:
+                await asyncio.sleep(1.0)
+            now_ts = time.monotonic()
+            if now_ts < _UPSTOX_COOLDOWN_UNTIL:
+                await asyncio.sleep(min(8.0, (_UPSTOX_COOLDOWN_UNTIL - now_ts) + 0.25))
+
+            if _has_fresh_scanner_cache(meta, norm_tf):
+                warmed += 1
+                return
+
+            async with sem:
+                if auth_aborted:
+                    return
+                while _ACTIVE_SCANNER_RUNS > 0 and not auth_aborted:
+                    await asyncio.sleep(1.0)
+                now_ts = time.monotonic()
+                if now_ts < _UPSTOX_COOLDOWN_UNTIL:
+                    await asyncio.sleep(min(8.0, (_UPSTOX_COOLDOWN_UNTIL - now_ts) + 0.25))
+                try:
+                    bars = await _get_cached_candles(
+                        meta, norm_tf, allow_live=True, allow_stale_on_error=False
+                    )
+                    if bars:
+                        warmed += 1
+                except Exception as exc:
+                    if _is_auth_error(exc):
+                        auth_aborted = True
+                        return
+                    if _is_rate_limit_error(exc):
+                        await asyncio.sleep(3.5)
+                await asyncio.sleep(pace_sleep)
+
+        await asyncio.gather(*[_one(item) for item in warm_universe])
+        return warmed
+
+    done_1d = await _warm_tf("1D", 0.30)
+    print(f"SCANNER_WARMUP_DONE: {done_1d}/{len(warm_universe)} symbols cached for 1D.")
+    if auth_aborted:
+        return
+    await asyncio.sleep(2.0)
+    done_15m = await _warm_tf("15m", 0.22)
+    print(f"SCANNER_15M_WARMUP_DONE: {done_15m}/{len(warm_universe)} symbols cached for 15m.")
+
+
+@app.on_event("startup")
+async def start_background_tasks() -> None:
+    asyncio.create_task(sync_fno_stocks_from_upstox(force=True))
+    asyncio.create_task(background_index_oi_scanner())
+    asyncio.create_task(_warmup_scanner_daily_cache())
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    await close_http_client()
+
+
+@app.get("/health")
+def health_check(
+    x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+):
+    now_ist = datetime.now(IST)
+    token_present = bool(resolve_effective_upstox_token(x_upstox_token))
+    oauth_configured = bool(
+        os.getenv("UPSTOX_API_KEY", "").strip()
+        and os.getenv("UPSTOX_API_SECRET", "").strip()
+        and os.getenv("UPSTOX_REDIRECT_URI", "").strip()
+    )
+    return {
+        "status": "ok",
+        "mode": "UPSTOX_LIVE" if token_present else "FREE_PREVIEW",
+        "token_configured": token_present,
+        "oauth_configured": oauth_configured,
+        "free_preview_available": yf is not None,
+        "fno_stocks_count": len(FNO_STOCKS),
+        "dynamic_sync_active": _FNO_SYNC_SUCCESS,
+        "market_open": is_market_open(now_ist),
+        "oi_scanner_active": is_market_open(now_ist),
+        "timestamp": now_ist.isoformat(),
+    }
+
+
+@app.get("/api/auth/upstox/login")
+def upstox_oauth_login(
+    state: Optional[str] = Query(None),
+    redirect: bool = Query(False),
+):
+    api_key = os.getenv("UPSTOX_API_KEY", "").strip()
+    redirect_uri = os.getenv("UPSTOX_REDIRECT_URI", "").strip()
+    if not api_key or not redirect_uri:
+        raise HTTPException(
+            status_code=500,
+            detail="UPSTOX_API_KEY and UPSTOX_REDIRECT_URI must be configured in environment variables",
+        )
+    params: Dict[str, str] = {
+        "response_type": "code",
+        "client_id": api_key,
+        "redirect_uri": redirect_uri,
+    }
+    if state and str(state).strip():
+        params["state"] = str(state).strip()
+    auth_url = f"{UPSTOX_OAUTH_DIALOG_URL}?{urlencode(params)}"
+    if redirect:
+        return RedirectResponse(url=auth_url, status_code=302)
+    return {
+        "auth_url": auth_url,
+        "redirect_uri": redirect_uri,
+    }
+
+
+@app.get("/api/auth/upstox/callback")
+async def upstox_oauth_callback(
+    code: Optional[str] = Query(None),
+    error: Optional[str] = Query(None),
+    error_description: Optional[str] = Query(None),
+    state: Optional[str] = Query(None),
+):
+    frontend_url = (
+        os.getenv("FRONTEND_URL", "http://localhost:3000").strip().rstrip("/")
+        or "http://localhost:3000"
+    )
+    if error:
+        err_msg = str(error_description or error).strip()
+        return RedirectResponse(
+            url=f"{frontend_url}/#upstox_auth_error={quote(err_msg, safe='')}",
+            status_code=302,
+        )
+    if not code or not str(code).strip():
+        return RedirectResponse(
+            url=f"{frontend_url}/#upstox_auth_error={quote('Missing authorization code', safe='')}",
+            status_code=302,
+        )
+
+    api_key = os.getenv("UPSTOX_API_KEY", "").strip()
+    api_secret = os.getenv("UPSTOX_API_SECRET", "").strip()
+    redirect_uri = os.getenv("UPSTOX_REDIRECT_URI", "").strip()
+    if not api_key or not api_secret or not redirect_uri:
+        raise HTTPException(
+            status_code=500,
+            detail="UPSTOX_API_KEY, UPSTOX_API_SECRET, and UPSTOX_REDIRECT_URI must be configured",
+        )
+
+    try:
+        client = await get_http_client()
+        token_resp = await client.post(
+            UPSTOX_OAUTH_TOKEN_URL,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            data={
+                "code": str(code).strip(),
+                "client_id": api_key,
+                "client_secret": api_secret,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            },
+            timeout=22.0,
+        )
+    except Exception as exc:
+        print(f"[UPSTOX_OAUTH_CALLBACK_NET_ERR] err={repr(exc)}")
+        return RedirectResponse(
+            url=f"{frontend_url}/#upstox_auth_error={quote('Failed to reach Upstox token endpoint', safe='')}",
+            status_code=302,
+        )
+
+    if token_resp.status_code != 200:
+        print(f"[UPSTOX_OAUTH_CALLBACK_FAIL] status={token_resp.status_code}")
+        return RedirectResponse(
+            url=f"{frontend_url}/#upstox_auth_error={quote(f'Upstox token exchange failed ({token_resp.status_code})', safe='')}",
+            status_code=302,
+        )
+
+    try:
+        token_payload = token_resp.json()
+    except Exception:
+        token_payload = {}
+
+    access_token = str(token_payload.get("access_token") or "").strip()
+    if not access_token:
+        return RedirectResponse(
+            url=f"{frontend_url}/#upstox_auth_error={quote('Upstox did not return an access token', safe='')}",
+            status_code=302,
+        )
+
+    fragment = f"upstox_token={quote(access_token, safe='')}"
+    if state and str(state).strip():
+        fragment += f"&state={quote(str(state).strip(), safe='')}"
+    return RedirectResponse(url=f"{frontend_url}/#{fragment}", status_code=302)
+
+
+@app.get("/api/symbols")
+@app.get("/symbols")
+@app.get("/api/instruments")
+@app.get("/instruments")
+async def get_symbols(force: bool = Query(False)):
+    await sync_fno_stocks_from_upstox(force=force)
+    return {
+        "indices": FNO_INDICES,
+        "stocks": FNO_STOCKS,
+        "all": FNO_INDICES + FNO_STOCKS,
+    }
+
+
+@app.get("/api/fno-stocks")
+async def get_fno_stocks(force: bool = Query(False)):
+    await sync_fno_stocks_from_upstox(force=force)
+    return {
+        "stocks": FNO_STOCKS,
+        "count": len(FNO_STOCKS),
+        "dynamic_sync_active": _FNO_SYNC_SUCCESS,
+    }
+
+
+@app.get("/api/expiries")
+@app.get("/expiries")
+async def get_expiries(
+    symbol: str = Query("NIFTY"),
+    x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+):
+    effective_tok = resolve_effective_upstox_token(x_upstox_token)
+    ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
+    try:
+        meta = resolve_symbol(symbol)
+        client = await get_http_client()
+        chosen, all_expiries, _ = await resolve_symbol_expiries(
+            client, meta["instrument_key"], None
+        )
+        return {
+            "symbol": meta["symbol"],
+            "expiry": chosen,
+            "expiries": all_expiries,
+        }
+    finally:
+        _UPSTOX_TOKEN_CTX.reset(ctx_reset)
+
+
+@app.get("/api/oi-alerts")
+def get_oi_alerts(
+    min_drop: int = Query(100_000, ge=10_000),
+    max_drop: int = Query(10_000_000, ge=100_000),
+    symbol: Optional[str] = Query(None),
+):
+    items = list(OI_HISTORY)
+    filtered = [
+        a
+        for a in items
+        if min_drop <= a["oi_drop"] <= max_drop
+        and (not symbol or a["symbol"] == symbol.upper().strip())
+    ]
+    return {
+        "min_drop": min_drop,
+        "max_drop": max_drop,
+        "market_open": is_market_open(),
+        "count": len(filtered),
+        "alerts": filtered,
+    }
+
+
+@app.websocket("/ws/oi-alerts")
+async def ws_oi_alerts(websocket: WebSocket):
+    await websocket.accept()
+    ALERT_CLIENTS.add(websocket)
+    try:
+        await websocket.send_json(
+            {
+                "type": "OI_ALERT_SNAPSHOT",
+                "market_open": is_market_open(),
+                "alerts": list(OI_HISTORY)[:30] if is_market_open() else [],
+            }
+        )
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ALERT_CLIENTS.discard(websocket)
+    except Exception:
+        ALERT_CLIENTS.discard(websocket)
+
+
+@app.websocket("/ws/option-chain")
+async def ws_option_chain(
+    websocket: WebSocket,
+    symbol: str = Query("NIFTY"),
+    expiry: Optional[str] = Query(None),
+    token: Optional[str] = Query(None),
+):
+    await websocket.accept()
+    curr_symbol = symbol
+    curr_expiry = expiry
+    curr_token = (
+        token
+        or websocket.headers.get("x-upstox-token")
+        or websocket.headers.get("X-Upstox-Token")
+        or ""
+    ).strip()
+
+    # Wait briefly for initial AUTH_SUBSCRIBE frame so per-user token is captured before first fetch
+    try:
+        init_msg = await asyncio.wait_for(websocket.receive_text(), timeout=0.6)
+        if init_msg:
+            parsed_init = json.loads(init_msg)
+            if isinstance(parsed_init, dict):
+                if parsed_init.get("symbol"):
+                    curr_symbol = str(parsed_init["symbol"]).strip()
+                if "expiry" in parsed_init:
+                    curr_expiry = parsed_init["expiry"]
+                if isinstance(parsed_init.get("token"), str) and parsed_init["token"].strip():
+                    curr_token = parsed_init["token"].strip()
+    except asyncio.TimeoutError:
+        pass
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        pass
+
+    try:
+        while True:
+            effective_ws_tok = resolve_effective_upstox_token(curr_token or None)
+            ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_ws_tok or None)
+            try:
+                chain_payload = await build_live_option_chain(
+                    symbol=curr_symbol, expiry=curr_expiry
+                )
+                await websocket.send_json(
+                    {"type": "OPTION_CHAIN_UPDATE", "data": chain_payload}
+                )
+            except Exception as exc:
+                await websocket.send_json(
+                    {"type": "OPTION_CHAIN_ERROR", "detail": str(exc)}
+                )
+            finally:
+                _UPSTOX_TOKEN_CTX.reset(ctx_reset)
+
+            try:
+                msg = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+                if msg:
+                    parsed = json.loads(msg)
+                    if isinstance(parsed, dict):
+                        if parsed.get("symbol"):
+                            curr_symbol = str(parsed["symbol"]).strip()
+                        if "expiry" in parsed:
+                            curr_expiry = parsed["expiry"]
+                        if isinstance(parsed.get("token"), str) and parsed["token"].strip():
+                            curr_token = parsed["token"].strip()
+            except asyncio.TimeoutError:
+                pass
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+
+
+@app.get("/api/option-chain")
+async def get_option_chain(
+    symbol: str = Query("NIFTY"),
+    expiry: Optional[str] = Query(None),
+    x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+):
+    effective_tok = resolve_effective_upstox_token(x_upstox_token)
+    ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
+    try:
+        return await build_live_option_chain(symbol=symbol, expiry=expiry)
+    finally:
+        _UPSTOX_TOKEN_CTX.reset(ctx_reset)
+
+
+def _is_invalid_key_error(exc: Exception) -> bool:
+    txt = repr(exc)
+    return "UDAPI100011" in txt or "Invalid Instrument key" in txt
+
+
+def _is_transient_net_err(exc: Exception) -> bool:
+    txt = repr(exc)
+    return (
+        isinstance(exc, httpx.TimeoutException)
+        or "ReadTimeout" in txt
+        or "ConnectTimeout" in txt
+        or "429" in txt
+    )
+
+
+_UPSTOX_5MIN_UNSUPPORTED = False
+_UPSTOX_15MIN_UNSUPPORTED = False
+
+
+def _is_invalid_interval_error(exc: Exception) -> bool:
+    if isinstance(exc, HTTPException) and exc.status_code == 404:
+        return True
+    txt = repr(exc).lower()
+    return (
+        isinstance(exc, HTTPException)
+        and exc.status_code == 400
+        and ("interval" in txt or "udapi" in txt or "unit" in txt)
+    ) or ("400" in txt and ("interval" in txt or "udapi" in txt))
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    if isinstance(exc, HTTPException) and exc.status_code == 429:
+        return True
+    txt = repr(exc).lower()
+    return "429" in txt or "error 1015" in txt or "rate limit" in txt
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    if not isinstance(exc, HTTPException):
+        return False
+    if exc.status_code == 401:
+        return True
+    if exc.status_code == 403:
+        detail_lower = str(exc.detail or "").lower()
+        if "1015" in detail_lower or "rate limit" in detail_lower:
+            return False
+        return True
+    return False
+
+
+def _normalize_candle_interval(raw_iv: str) -> str:
+    t = str(raw_iv or "1D").strip()
+    if t == "1M":
+        return "1M"
+    tl = t.lower()
+    if tl in ("1mo", "mo", "month", "monthly"):
+        return "1M"
+    if tl in ("1m", "1min", "1minute", "minute"):
+        return "1m"
+    if tl in ("3m", "3min", "3minute"):
+        return "3m"
+    if tl in ("5m", "5min", "5minute"):
+        return "5m"
+    if tl in ("15m", "15min", "15minute"):
+        return "15m"
+    if tl in ("30m", "30min", "30minute"):
+        return "30m"
+    if tl in ("1h", "60m", "60min", "60minute", "1hour"):
+        return "1H"
+    if tl in ("2h", "120m", "120min", "120minute", "2hour"):
+        return "2H"
+    if tl in ("4h", "240m", "240min", "240minute", "4hour"):
+        return "4H"
+    if tl in ("1w", "w", "week", "weekly"):
+        return "1W"
+    if tl in ("1d", "d", "day", "daily"):
+        return "1D"
+    return t or "1D"
+
+
+_YFINANCE_INDEX_MAP: Dict[str, str] = {
+    "NIFTY": "^NSEI",
+    "NIFTY50": "^NSEI",
+    "NIFTY 50": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+    "NIFTYBANK": "^NSEBANK",
+    "NIFTY BANK": "^NSEBANK",
+    "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
+    "NIFTYFINSERVICE": "NIFTY_FIN_SERVICE.NS",
+    "NIFTY FIN SERVICE": "NIFTY_FIN_SERVICE.NS",
+    "MIDCPNIFTY": "NIFTY_MID_SELECT.NS",
+    "NIFTYNXT50": "^NSMIDCP",
+    "SENSEX": "^BSESN",
+}
+
+
+def _to_yfinance_symbol(symbol: str) -> str:
+    sym = str(symbol or "NIFTY").strip().upper()
+    if sym in _YFINANCE_INDEX_MAP:
+        return _YFINANCE_INDEX_MAP[sym]
+    if sym.endswith(".NS") or sym.endswith(".BO") or sym.startswith("^"):
+        return sym
+    return f"{sym}.NS"
+
+
+def _get_yfinance_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    loop_id = id(loop)
+    sem = _YFINANCE_SEMAPHORE_BY_LOOP.get(loop_id)
+    if sem is None:
+        sem = asyncio.Semaphore(SCANNER_CONCURRENCY)
+        _YFINANCE_SEMAPHORE_BY_LOOP.clear()
+        _YFINANCE_SEMAPHORE_BY_LOOP[loop_id] = sem
+    return sem
+
+
+def _fetch_yfinance_candles_sync(yf_symbol: str, norm_iv: str) -> List[Dict[str, Any]]:
+    if yf is None:
+        return []
+
+    iv_lower = norm_iv.lower()
+    yf_spec_map: Dict[str, Tuple[str, str, int, int, bool]] = {
+        "1m": ("1m", "5d", 1, 1, False),
+        "3m": ("1m", "5d", 1, 3, False),
+        "5m": ("5m", "15d", 5, 5, False),
+        "15m": ("15m", "30d", 15, 15, False),
+        "30m": ("30m", "30d", 30, 30, False),
+        "1h": ("60m", "60d", 60, 60, False),
+        "2h": ("60m", "60d", 60, 120, False),
+        "4h": ("60m", "60d", 60, 240, False),
+        "1d": ("1d", "2y", 1440, 1440, True),
+        "1w": ("1wk", "5y", 10080, 10080, True),
+    }
+    if norm_iv == "1M":
+        yf_interval, yf_period, src_mins, target_mins, is_daily = ("1mo", "10y", 43200, 43200, True)
+    else:
+        yf_interval, yf_period, src_mins, target_mins, is_daily = yf_spec_map.get(
+            iv_lower, ("1d", "2y", 1440, 1440, True)
+        )
+
+    try:
+        ticker = yf.Ticker(yf_symbol)
+        df = ticker.history(
+            period=yf_period,
+            interval=yf_interval,
+            auto_adjust=False,
+            actions=False,
+            raise_errors=False,
+        )
+    except Exception as exc:
+        print(f"[YFINANCE_FETCH_ERR] ticker={yf_symbol} interval={norm_iv} err={repr(exc)}")
+        return []
+
+    if df is None or getattr(df, "empty", True):
+        return []
+
+    raw_rows: List[Tuple[datetime, float, float, float, float, int]] = []
+    for idx_val, row in df.iterrows():
+        try:
+            dt = idx_val.to_pydatetime() if hasattr(idx_val, "to_pydatetime") else idx_val
+            if not isinstance(dt, datetime):
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            else:
+                dt = dt.astimezone(IST)
+
+            o = float(row.get("Open"))
+            h = float(row.get("High"))
+            l = float(row.get("Low"))
+            c = float(row.get("Close"))
+            if any(math.isnan(v) or math.isinf(v) for v in (o, h, l, c)):
+                continue
+            vol_raw = row.get("Volume", 0)
+            v = 0 if (vol_raw is None or (isinstance(vol_raw, float) and math.isnan(vol_raw))) else int(vol_raw)
+            raw_rows.append((dt, o, h, l, c, v))
+        except Exception:
+            continue
+
+    if not raw_rows:
+        return []
+
+    raw_rows.sort(key=lambda item: item[0])
+
+    if not is_daily and target_mins > src_mins:
+        grouped: Dict[datetime, List[Tuple[datetime, float, float, float, float, int]]] = {}
+        for item in raw_rows:
+            dt = item[0]
+            market_open = dt.replace(hour=9, minute=15, second=0, microsecond=0)
+            mins_since_open = max(0, int((dt - market_open).total_seconds() // 60))
+            bucket_idx = mins_since_open // target_mins
+            bucket_dt = market_open + timedelta(minutes=bucket_idx * target_mins)
+            grouped.setdefault(bucket_dt, []).append(item)
+
+        resampled: List[Tuple[datetime, float, float, float, float, int]] = []
+        for b_dt in sorted(grouped.keys()):
+            items = grouped[b_dt]
+            resampled.append(
+                (
+                    b_dt,
+                    items[0][1],
+                    max(x[2] for x in items),
+                    min(x[3] for x in items),
+                    items[-1][4],
+                    sum(x[5] for x in items),
+                )
+            )
+        raw_rows = resampled
+
+    candles: List[Dict[str, Any]] = []
+    seen_times: Set[Any] = set()
+    for dt, o, h, l, c, v in raw_rows:
+        time_val: Any = dt.strftime("%Y-%m-%d") if is_daily else int(dt.timestamp())
+        if time_val in seen_times:
+            continue
+        seen_times.add(time_val)
+        candles.append(
+            {
+                "time": time_val,
+                "open": round(o, 2),
+                "high": round(h, 2),
+                "low": round(l, 2),
+                "close": round(c, 2),
+                "volume": v,
+                "oi": 0,
+            }
+        )
+
+    return candles
+
+
+async def _fetch_yfinance_candles(
+    meta: Dict[str, Any], raw_interval: str
+) -> List[Dict[str, Any]]:
+    norm_iv = _normalize_candle_interval(raw_interval)
+    sym = str(meta.get("symbol") or "NIFTY").strip().upper()
+    yf_sym = _to_yfinance_symbol(sym)
+    cache_key = f"FREE:{sym}:{norm_iv}"
+    ttl_sec = _get_candle_cache_ttl(norm_iv)
+
+    cached_entry = FREE_CANDLE_CACHE.get(cache_key)
+    if cached_entry and (time.monotonic() - cached_entry[0]) < ttl_sec and cached_entry[1]:
+        return [dict(bar) for bar in cached_entry[1]]
+
+    inflight = _FREE_CANDLE_INFLIGHT.get(cache_key)
+    if inflight is not None and not inflight.done():
+        shared = await asyncio.shield(inflight)
+        return [dict(bar) for bar in shared]
+
+    loop = asyncio.get_running_loop()
+    inflight_fut: asyncio.Future = loop.create_future()
+    _FREE_CANDLE_INFLIGHT[cache_key] = inflight_fut
+    try:
+        yf_sem = _get_yfinance_semaphore()
+        async with yf_sem:
+            candles = await asyncio.to_thread(_fetch_yfinance_candles_sync, yf_sym, norm_iv)
+        if candles:
+            now_ts = time.monotonic()
+            copied = [dict(bar) for bar in candles]
+            FREE_CANDLE_CACHE[cache_key] = (now_ts, copied)
+            FREE_SCANNER_CACHE[(sym, norm_iv)] = (now_ts, [dict(bar) for bar in copied])
+            _prune_cache_if_needed(FREE_CANDLE_CACHE, ttl_default=900.0)
+            _prune_cache_if_needed(FREE_SCANNER_CACHE, ttl_default=900.0)
+        if not inflight_fut.done():
+            inflight_fut.set_result(candles)
+        return candles
+    except Exception as exc:
+        if not inflight_fut.done():
+            inflight_fut.set_exception(exc)
+        raise
+    finally:
+        if _FREE_CANDLE_INFLIGHT.get(cache_key) is inflight_fut:
+            _FREE_CANDLE_INFLIGHT.pop(cache_key, None)
+
+
+async def _fetch_candles_for_target(
+    meta: Dict[str, Any],
+    inst_label: str,
+    target_key: str,
+    raw_interval: str,
+) -> List[Dict[str, Any]]:
+    global _UPSTOX_5MIN_UNSUPPORTED, _UPSTOX_15MIN_UNSUPPORTED
+    clean_key = str(target_key or "").strip()
+    if not clean_key or "|" not in clean_key:
+        print(
+            f"[CANDLES_INVALID_KEY] symbol={meta.get('symbol')} instrument={inst_label} key={clean_key!r}"
+        )
+        return []
+
+    encoded_key = quote(unquote(clean_key), safe="")
+    norm_iv = _normalize_candle_interval(raw_interval)
+    iv_lower = norm_iv.lower()
+    tok_scope = _token_fingerprint(resolve_effective_upstox_token())
+    cache_key = f"{tok_scope}:{clean_key}:{norm_iv}"
+    ttl_sec = _get_candle_cache_ttl(norm_iv)
+
+    cached_entry = CANDLE_CACHE.get(cache_key)
+    if cached_entry and (time.monotonic() - cached_entry[0]) < ttl_sec and cached_entry[1]:
+        return [dict(bar) for bar in cached_entry[1]]
+
+    inflight = _CANDLE_INFLIGHT.get(cache_key)
+    if inflight is not None and not inflight.done():
+        shared = await asyncio.shield(inflight)
+        return [dict(bar) for bar in shared]
+
+    loop = asyncio.get_running_loop()
+    inflight_fut: asyncio.Future = loop.create_future()
+    _CANDLE_INFLIGHT[cache_key] = inflight_fut
+    try:
+        candles = await _fetch_candles_for_target_uncached(
+            meta, inst_label, clean_key, encoded_key, norm_iv, iv_lower
+        )
+        if candles:
+            CANDLE_CACHE[cache_key] = (time.monotonic(), [dict(bar) for bar in candles])
+            _prune_cache_if_needed(CANDLE_CACHE, ttl_default=900.0)
+        if not inflight_fut.done():
+            inflight_fut.set_result(candles)
+        return candles
+    except Exception as exc:
+        if not inflight_fut.done():
+            inflight_fut.set_exception(exc)
+        raise
+    finally:
+        if _CANDLE_INFLIGHT.get(cache_key) is inflight_fut:
+            _CANDLE_INFLIGHT.pop(cache_key, None)
+
+
+async def _fetch_candles_for_target_uncached(
+    meta: Dict[str, Any],
+    inst_label: str,
+    clean_key: str,
+    encoded_key: str,
+    norm_iv: str,
+    iv_lower: str,
+) -> List[Dict[str, Any]]:
+    global _UPSTOX_5MIN_UNSUPPORTED, _UPSTOX_15MIN_UNSUPPORTED
+
+    bucket_map = {
+        "1m": 1,
+        "3m": 3,
+        "5m": 5,
+        "15m": 15,
+        "30m": 30,
+        "1h": 60,
+        "2h": 120,
+        "4h": 240,
+    }
+    target_bucket_mins = 1 if norm_iv == "1M" else bucket_map.get(iv_lower, 1)
+    is_weekly = norm_iv == "1W"
+    is_monthly = norm_iv == "1M"
+    is_daily = norm_iv == "1D" or is_weekly or is_monthly
+
+    # Candidate tuples: (api_ver, hist_spec, source_mins, max_chunk_days, intra_spec)
+    # V3 is tried first (supports native 1m/5m/15m/30m/1H/1D), with V2 + 1m resampling fallbacks.
+    if is_daily:
+        iv_candidates = [
+            ("v3", "days/1", 1440, 1095, "minutes/1"),
+            ("v2", "day", 1440, 365, "1minute"),
+        ]
+    elif target_bucket_mins == 5:
+        iv_candidates = [("v3", "minutes/5", 5, 25, "minutes/5")]
+        if not _UPSTOX_5MIN_UNSUPPORTED:
+            iv_candidates.append(("v2", "5minute", 5, 20, "5minute"))
+        iv_candidates.extend(
+            [
+                ("v3", "minutes/1", 1, 15, "minutes/1"),
+                ("v2", "1minute", 1, 15, "1minute"),
+            ]
+        )
+    elif target_bucket_mins == 15:
+        iv_candidates = [("v3", "minutes/15", 15, 25, "minutes/15")]
+        if not _UPSTOX_15MIN_UNSUPPORTED:
+            iv_candidates.append(("v2", "15minute", 15, 20, "15minute"))
+        iv_candidates.extend(
+            [
+                ("v3", "minutes/1", 1, 15, "minutes/1"),
+                ("v2", "1minute", 1, 15, "1minute"),
+            ]
+        )
+    elif target_bucket_mins == 30:
+        iv_candidates = [
+            ("v3", "minutes/30", 30, 60, "minutes/30"),
+            ("v2", "30minute", 30, 30, "30minute"),
+            ("v3", "minutes/1", 1, 15, "minutes/1"),
+            ("v2", "1minute", 1, 15, "1minute"),
+        ]
+    elif target_bucket_mins >= 60 and target_bucket_mins % 60 == 0:
+        hrs = max(1, min(5, target_bucket_mins // 60))
+        iv_candidates = [
+            ("v3", f"hours/{hrs}", hrs * 60, 60, f"hours/{hrs}"),
+            ("v3", "minutes/30", 30, 60, "minutes/30"),
+            ("v2", "30minute", 30, 30, "30minute"),
+            ("v3", "minutes/1", 1, 15, "minutes/1"),
+            ("v2", "1minute", 1, 15, "1minute"),
+        ]
+    elif target_bucket_mins == 3:
+        iv_candidates = [
+            ("v3", "minutes/3", 3, 25, "minutes/3"),
+            ("v3", "minutes/1", 1, 15, "minutes/1"),
+            ("v2", "1minute", 1, 15, "1minute"),
+        ]
+    else:
+        iv_candidates = [
+            ("v3", "minutes/1", 1, 15, "minutes/1"),
+            ("v2", "1minute", 1, 15, "1minute"),
+        ]
+
+    today = datetime.now(IST).date()
+    to_date = today.strftime("%Y-%m-%d")
+
+    if is_monthly:
+        lookback_days = 3650
+    elif is_weekly:
+        lookback_days = 2555
+    elif is_daily:
+        lookback_days = 1825
+    elif target_bucket_mins >= 30:
+        lookback_days = 30
+    elif target_bucket_mins >= 5:
+        lookback_days = 15
+    elif target_bucket_mins >= 3:
+        lookback_days = 10
+    else:
+        # Compact recent window (~5 trading days) for fast, reliable 1m candles
+        lookback_days = 7
+
+    client = await get_http_client()
+    chunk_sem = asyncio.Semaphore(SCANNER_CONCURRENCY)
+
+    async def _fetch_chunk_path(path: str) -> Any:
+        async with chunk_sem:
+            return await fetch_upstox_get(client, path)
+
+    def _build_hist_path(
+        api_ver: str, iv_spec: str, c_to_str: str, c_from_str: str
+    ) -> str:
+        prefix = "/v3" if api_ver == "v3" else "/v2"
+        return f"{prefix}/historical-candle/{encoded_key}/{iv_spec}/{c_to_str}/{c_from_str}"
+
+    def _build_intra_path(api_ver: str, intra_spec: str) -> str:
+        prefix = "/v3" if api_ver == "v3" else "/v2"
+        return f"{prefix}/historical-candle/intraday/{encoded_key}/{intra_spec}"
+
+    async def _fetch_hist_chunked(
+        api_ver: str, iv_spec: str, chunk_days: int, range_start: Any
+    ) -> Tuple[List[List[Any]], bool, bool]:
+        chunk_paths: List[str] = []
+        cursor_to = today
+        while cursor_to >= range_start:
+            cursor_from = max(range_start, cursor_to - timedelta(days=chunk_days - 1))
+            c_to_str = cursor_to.strftime("%Y-%m-%d")
+            c_from_str = cursor_from.strftime("%Y-%m-%d")
+            chunk_paths.append(_build_hist_path(api_ver, iv_spec, c_to_str, c_from_str))
+            if cursor_from <= range_start:
+                break
+            cursor_to = cursor_from - timedelta(days=1)
+
+        chunk_results = await asyncio.gather(
+            *[_fetch_chunk_path(p) for p in chunk_paths],
+            return_exceptions=True,
+        )
+        merged: List[List[Any]] = []
+        saw_invalid_key = False
+        saw_unsupported_iv = False
+        for idx, res in enumerate(chunk_results):
+            if isinstance(res, Exception):
+                if _is_auth_error(res):
+                    raise res
+                if _is_invalid_key_error(res):
+                    saw_invalid_key = True
+                elif _is_invalid_interval_error(res):
+                    saw_unsupported_iv = True
+                else:
+                    print(
+                        f"[HIST_CHUNK_ERR] path={chunk_paths[idx]} err={repr(res)}"
+                    )
+            else:
+                merged.extend(res.get("data", {}).get("candles", []) or [])
+        return merged, saw_invalid_key, saw_unsupported_iv
+
+    def _mark_unsupported_iv(api_ver: str, iv_spec: str) -> None:
+        global _UPSTOX_5MIN_UNSUPPORTED, _UPSTOX_15MIN_UNSUPPORTED
+        if api_ver == "v2":
+            if iv_spec == "5minute":
+                _UPSTOX_5MIN_UNSUPPORTED = True
+            elif iv_spec == "15minute":
+                _UPSTOX_15MIN_UNSUPPORTED = True
+
+    async def _fetch_for_iv(
+        api_ver: str,
+        iv_spec: str,
+        chunk_size: int,
+        intra_spec: str,
+        eff_lookback_days: int,
+    ) -> Tuple[List[List[Any]], List[List[Any]], bool, bool]:
+        eff_start = today - timedelta(days=max(1, eff_lookback_days - 1))
+        eff_from = eff_start.strftime("%Y-%m-%d")
+        intra_path = _build_intra_path(api_ver, intra_spec)
+
+        hist_out: List[List[Any]] = []
+        invalid_key = False
+        unsupported_iv = False
+        hist_failed = False
+        saw_rate_limit = False
+
+        if eff_lookback_days > chunk_size:
+            hist_chunk_res, intra_res = await asyncio.gather(
+                _fetch_hist_chunked(api_ver, iv_spec, chunk_size, eff_start),
+                fetch_upstox_get(client, intra_path),
+                return_exceptions=True,
+            )
+            if isinstance(hist_chunk_res, Exception):
+                if _is_auth_error(hist_chunk_res):
+                    raise hist_chunk_res
+                hist_failed = True
+                if _is_rate_limit_error(hist_chunk_res):
+                    saw_rate_limit = True
+                elif _is_invalid_key_error(hist_chunk_res):
+                    invalid_key = True
+                elif _is_invalid_interval_error(hist_chunk_res):
+                    unsupported_iv = True
+                    _mark_unsupported_iv(api_ver, iv_spec)
+                else:
+                    print(f"[HIST_CHUNKED_ERR] spec={api_ver}:{iv_spec} err={repr(hist_chunk_res)}")
+            else:
+                hist_out, invalid_key, unsupported_iv = hist_chunk_res
+                if unsupported_iv:
+                    _mark_unsupported_iv(api_ver, iv_spec)
+        else:
+            hist_path = _build_hist_path(api_ver, iv_spec, to_date, eff_from)
+            hist_res, intra_res = await asyncio.gather(
+                fetch_upstox_get(client, hist_path),
+                fetch_upstox_get(client, intra_path),
+                return_exceptions=True,
+            )
+            if isinstance(hist_res, Exception):
+                if _is_auth_error(hist_res):
+                    raise hist_res
+                hist_failed = True
+                if _is_rate_limit_error(hist_res):
+                    saw_rate_limit = True
+                elif _is_invalid_key_error(hist_res):
+                    invalid_key = True
+                elif _is_invalid_interval_error(hist_res):
+                    unsupported_iv = True
+                    _mark_unsupported_iv(api_ver, iv_spec)
+                else:
+                    print(f"[HIST_ERR] path={hist_path} err={repr(hist_res)}")
+            else:
+                hist_out = hist_res.get("data", {}).get("candles", []) or []
+
+        intra_out: List[List[Any]] = []
+        if isinstance(intra_res, Exception):
+            if _is_auth_error(intra_res):
+                raise intra_res
+            if _is_rate_limit_error(intra_res):
+                saw_rate_limit = True
+            elif _is_invalid_key_error(intra_res):
+                invalid_key = True
+            elif _is_invalid_interval_error(intra_res):
+                unsupported_iv = True
+                _mark_unsupported_iv(api_ver, iv_spec)
+            else:
+                print(f"[INTRA_ERR] path={intra_path} err={repr(intra_res)}")
+        else:
+            intra_out = intra_res.get("data", {}).get("candles", []) or []
+
+        # Retry with to_date=yesterday only if primary historical succeeded with empty candles
+        if (
+            not hist_out
+            and not hist_failed
+            and not saw_rate_limit
+            and not invalid_key
+            and not unsupported_iv
+        ):
+            yest_date = today - timedelta(days=1)
+            short_days = min(eff_lookback_days, 30 if is_daily else 15)
+            short_from = (yest_date - timedelta(days=max(3, short_days - 1))).strftime("%Y-%m-%d")
+            yest_to = yest_date.strftime("%Y-%m-%d")
+            short_path = _build_hist_path(api_ver, iv_spec, yest_to, short_from)
+            try:
+                short_res = await fetch_upstox_get(client, short_path)
+                short_candles = short_res.get("data", {}).get("candles", []) or []
+                if short_candles:
+                    hist_out = short_candles
+            except Exception as exc:
+                if _is_auth_error(exc):
+                    raise exc
+                if _is_rate_limit_error(exc):
+                    saw_rate_limit = True
+                elif _is_invalid_key_error(exc):
+                    invalid_key = True
+                elif _is_invalid_interval_error(exc):
+                    unsupported_iv = True
+                    _mark_unsupported_iv(api_ver, iv_spec)
+                else:
+                    print(f"[HIST_YEST_RETRY_ERR] path={short_path} err={repr(exc)}")
+
+        return hist_out, intra_out, invalid_key, saw_rate_limit
+
+    raw_hist_candles: List[List[Any]] = []
+    raw_intra_candles: List[List[Any]] = []
+    backup_intra_candles: List[List[Any]] = []
+    chosen_source_mins = target_bucket_mins
+    hit_rate_limit = False
+    for api_ver, iv_spec, src_mins, chunk_days, intra_spec in iv_candidates:
+        # Compact 1m fallback window: up to 15 days when resampling into 5m/15m/1H
+        if target_bucket_mins >= 5 and src_mins == 1:
+            eff_days = min(lookback_days, 15)
+        else:
+            eff_days = lookback_days
+        h_part, i_part, is_bad_key, saw_rl = await _fetch_for_iv(
+            api_ver, iv_spec, chunk_days, intra_spec, eff_days
+        )
+        if saw_rl:
+            hit_rate_limit = True
+        if h_part:
+            raw_hist_candles = h_part
+            raw_intra_candles = i_part
+            chosen_source_mins = src_mins
+            break
+        if i_part and not backup_intra_candles:
+            backup_intra_candles = i_part
+            chosen_source_mins = src_mins
+        if is_bad_key or saw_rl:
+            break
+
+    if not raw_hist_candles and not raw_intra_candles and backup_intra_candles:
+        raw_intra_candles = backup_intra_candles
+
+    if not raw_hist_candles and not raw_intra_candles and hit_rate_limit:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Upstox rate limit (429/1015) fetching {meta.get('symbol')} {norm_iv}",
+        )
+
+    raw_candles: List[List[Any]] = list(raw_hist_candles)
+    if is_daily and raw_intra_candles:
+        today_str = today.strftime("%Y-%m-%d")
+        has_today = any(str(c[0]).startswith(today_str) for c in raw_candles)
+        if not has_today:
+            ordered = list(reversed(raw_intra_candles))
+            o = float(ordered[0][1])
+            h = max(float(x[2]) for x in ordered)
+            l = min(float(x[3]) for x in ordered)
+            cl = float(ordered[-1][4])
+            v = sum(int(x[5] or 0) for x in ordered)
+            raw_candles.insert(
+                0, [f"{today_str}T00:00:00+05:30", o, h, l, cl, v, 0]
+            )
+    elif not is_daily and raw_intra_candles:
+        raw_candles = raw_intra_candles + raw_candles
+
+    by_ts: Dict[str, List[Any]] = {}
+    for c in raw_candles:
+        if isinstance(c, (list, tuple)) and len(c) >= 5:
+            by_ts[str(c[0])] = list(c)
+
+    sorted_raw = [by_ts[k] for k in sorted(by_ts.keys())]
+
+    if not is_daily and target_bucket_mins > chosen_source_mins and sorted_raw:
+        grouped: Dict[datetime, List[List[Any]]] = {}
+        for c in sorted_raw:
+            ts_str = str(c[0])
+            dt = datetime.fromisoformat(ts_str)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            else:
+                dt = dt.astimezone(IST)
+
+            if target_bucket_mins == 5:
+                ts_epoch = int(dt.timestamp())
+                bucket_ts = ts_epoch - (ts_epoch % 300)
+                bucket_dt = datetime.fromtimestamp(bucket_ts, tz=IST)
+            else:
+                market_open = dt.replace(hour=9, minute=15, second=0, microsecond=0)
+                mins_since_open = max(
+                    0, int((dt - market_open).total_seconds() // 60)
+                )
+                bucket_idx = mins_since_open // target_bucket_mins
+                bucket_dt = market_open + timedelta(minutes=bucket_idx * target_bucket_mins)
+            grouped.setdefault(bucket_dt, []).append(c)
+
+        aggregated_raw: List[List[Any]] = []
+        for b_dt in sorted(grouped.keys()):
+            items = grouped[b_dt]
+            o = float(items[0][1])
+            h = max(float(x[2]) for x in items)
+            l = min(float(x[3]) for x in items)
+            cl = float(items[-1][4])
+            v = sum(int(x[5] or 0) for x in items)
+            oi = int(items[-1][6] or 0) if len(items[-1]) > 6 else 0
+            aggregated_raw.append([b_dt.isoformat(), o, h, l, cl, v, oi])
+        sorted_raw = aggregated_raw
+
+    if (is_weekly or is_monthly) and sorted_raw:
+        p_grouped: Dict[str, List[List[Any]]] = {}
+        for c in sorted_raw:
+            dt = datetime.fromisoformat(str(c[0]))
+            if is_monthly:
+                p_key = dt.strftime("%Y-%m-01")
+            else:
+                monday = dt.date() - timedelta(days=dt.weekday())
+                p_key = monday.strftime("%Y-%m-%d")
+            p_grouped.setdefault(p_key, []).append(c)
+
+        p_raw: List[List[Any]] = []
+        for pk in sorted(p_grouped.keys()):
+            items = p_grouped[pk]
+            p_raw.append(
+                [
+                    f"{pk}T00:00:00+05:30",
+                    float(items[0][1]),
+                    max(float(x[2]) for x in items),
+                    min(float(x[3]) for x in items),
+                    float(items[-1][4]),
+                    sum(int(x[5] or 0) for x in items),
+                    int(items[-1][6] or 0) if len(items[-1]) > 6 else 0,
+                ]
+            )
+        sorted_raw = p_raw
+
+    candles: List[Dict[str, Any]] = []
+    seen_times = set()
+    for c in sorted_raw:
+        ts_str = str(c[0])
+        try:
+            dt = datetime.fromisoformat(ts_str)
+            time_val: Any = ts_str[:10] if is_daily else int(dt.timestamp())
+        except Exception:
+            time_val = ts_str[:10] if is_daily else ts_str
+
+        if time_val in seen_times:
+            continue
+        seen_times.add(time_val)
+
+        candles.append(
+            {
+                "time": time_val,
+                "open": float(c[1]),
+                "high": float(c[2]),
+                "low": float(c[3]),
+                "close": float(c[4]),
+                "volume": int(c[5] or 0),
+                "oi": int(c[6] or 0) if len(c) > 6 else 0,
+            }
+        )
+
+    if not candles:
+        print(
+            f"[CANDLES_RESULT_EMPTY] symbol={meta.get('symbol')} instrument={inst_label} key={clean_key} interval={norm_iv}"
+        )
+
+    return candles
+
+
+def _extract_strike_from_suffix(rem: str) -> Optional[float]:
+    clean = str(rem or "").strip(" -_")
+    if not clean:
+        return None
+    m_month_compact = re.match(
+        r"^\d{2,4}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s_-]*(\d+(?:\.\d+)?)$",
+        clean,
+    )
+    if m_month_compact:
+        try:
+            return float(m_month_compact.group(1))
+        except Exception:
+            return None
+    m_month_spaced = re.match(
+        r"^\d{1,2}[\s_-]+(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:[\s_-]+\d{2,4})?[\s_-]+(\d+(?:\.\d+)?)$",
+        clean,
+    )
+    if m_month_spaced:
+        try:
+            return float(m_month_spaced.group(1))
+        except Exception:
+            return None
+    m_weekly = re.match(r"^\d{2}[OND1-9]\d{2}(\d+(?:\.\d+)?)$", clean)
+    if m_weekly:
+        try:
+            return float(m_weekly.group(1))
+        except Exception:
+            return None
+    m_plain = re.match(r"^(\d+(?:\.\d+)?)$", clean)
+    if m_plain:
+        try:
+            return float(m_plain.group(1))
+        except Exception:
+            return None
+    tokens = re.split(r"[\s_-]+", clean)
+    for tok in reversed(tokens):
+        if re.match(r"^\d+(?:\.\d+)?$", tok):
+            try:
+                return float(tok)
+            except Exception:
+                pass
+    return None
+
+
+def _parse_option_symbol(
+    raw_symbol: str,
+) -> Optional[Tuple[str, Optional[float], str]]:
+    sym = str(raw_symbol or "").strip().upper()
+    if not sym or sym in SYMBOL_MAP or "|" in sym:
+        return None
+    if not (sym.endswith("CE") or sym.endswith("PE")):
+        return None
+
+    opt_side = sym[-2:]
+    stem = sym[:-2].strip(" -_")
+    if not stem:
+        return None
+
+    known_underlyings = sorted(SYMBOL_MAP.keys(), key=len, reverse=True)
+    for base in known_underlyings:
+        if stem == base:
+            return base, None, opt_side
+        if stem.startswith(base):
+            rest = stem[len(base) :]
+            if rest and (rest[0] in (" ", "-", "_") or rest[0].isdigit()):
+                return base, _extract_strike_from_suffix(rest), opt_side
+
+    if not _OPTION_CONTRACT_RE.search(sym) and sym not in FO_SYMBOL_KEY_MAP:
+        return None
+
+    if " " in stem or "-" in stem or "_" in stem:
+        parts = [p for p in re.split(r"[\s_-]+", stem) if p]
+        if parts:
+            underlying = parts[0]
+            rest = " ".join(parts[1:])
+            return underlying, _extract_strike_from_suffix(rest), opt_side
+
+    m_generic = re.match(
+        r"^([A-Z0-9&-]+?)(?:\d{2,4}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)|\d{2}[OND1-9]\d{2})?(\d+(?:\.\d+)?)$",
+        stem,
+    )
+    if m_generic:
+        underlying = m_generic.group(1)
+        try:
+            strike_val = float(m_generic.group(2))
+        except Exception:
+            strike_val = None
+        return underlying, strike_val, opt_side
+
+    return None
+
+
+@app.get("/api/candles")
+@app.get("/candles")
+async def get_live_candles(
+    symbol: str = Query("NIFTY"),
+    instrument: str = Query("SPOT"),
+    interval: str = Query("1D"),
+    expiry: Optional[str] = Query(None),
+    strike: Optional[float] = Query(None),
+    instrument_key: Optional[str] = Query(None),
+    x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+):
+    effective_tok = resolve_effective_upstox_token(x_upstox_token)
+    ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
+    try:
+        raw_symbol = str(symbol or "NIFTY").strip().upper()
+        inst_upper = str(instrument or "SPOT").strip().upper()
+        resolved_strike = strike
+        effective_symbol = raw_symbol
+
+        explicit_key = instrument_key.strip() if instrument_key else ""
+        if not explicit_key and "|" in str(symbol or ""):
+            explicit_key = str(symbol).strip()
+            if inst_upper == "SPOT" and explicit_key.upper().startswith("NSE_FO|"):
+                inst_upper = "OPT"
+
+        direct_fo_key = FO_SYMBOL_KEY_MAP.get(raw_symbol) or FO_SYMBOL_KEY_MAP.get(
+            re.sub(r"\s+", "", raw_symbol)
+        )
+        parsed_opt = _parse_option_symbol(raw_symbol)
+        if parsed_opt is not None:
+            opt_underlying, opt_strike, opt_side = parsed_opt
+            effective_symbol = opt_underlying
+            if inst_upper not in ("CE", "PE", "OPT", "OPTION"):
+                inst_upper = opt_side
+            if resolved_strike is None and opt_strike is not None:
+                resolved_strike = opt_strike
+        elif direct_fo_key and inst_upper not in ("CE", "PE", "OPT", "OPTION"):
+            if raw_symbol.endswith("CE"):
+                inst_upper = "CE"
+            elif raw_symbol.endswith("PE"):
+                inst_upper = "PE"
+            else:
+                inst_upper = "OPT"
+
+        meta = resolve_symbol(effective_symbol)
+        raw_iv = str(interval).strip()
+        norm_iv = _normalize_candle_interval(raw_iv)
+        feed_scope = f"LIVE:{_token_fingerprint(effective_tok)}" if effective_tok else "FREE"
+        api_cache_key = (
+            f"{feed_scope}:{meta['symbol']}:{inst_upper}:{norm_iv}:"
+            f"{resolved_strike if resolved_strike is not None else ''}:"
+            f"{expiry or ''}:{explicit_key}"
+        )
+        api_ttl = _get_candle_cache_ttl(norm_iv)
+        cached_api_entry = CANDLE_API_RESPONSE_CACHE.get(api_cache_key)
+        if (
+            cached_api_entry
+            and (time.monotonic() - cached_api_entry[0]) < api_ttl
+            and cached_api_entry[1].get("candles")
+        ):
+            cached_payload = dict(cached_api_entry[1])
+            cached_payload["candles"] = [dict(bar) for bar in cached_payload["candles"]]
+            cached_payload["requested_interval"] = raw_iv
+            cached_payload["cached"] = True
+            return cached_payload
+
+        is_option_request = inst_upper in ("CE", "PE", "OPT", "OPTION")
+
+        async def _build_free_preview_response(fallback_reason_flag: bool) -> Dict[str, Any]:
+            free_cache_key = f"FREE:{meta['symbol']}:{inst_upper}:{norm_iv}:::"
+            free_cached = CANDLE_API_RESPONSE_CACHE.get(free_cache_key)
+            if (
+                free_cached
+                and (time.monotonic() - free_cached[0]) < api_ttl
+                and free_cached[1].get("candles")
+            ):
+                p = dict(free_cached[1])
+                p["candles"] = [dict(bar) for bar in p["candles"]]
+                p["requested_interval"] = raw_iv
+                p["requested_instrument"] = inst_upper
+                p["fallback_used"] = fallback_reason_flag or bool(p.get("fallback_used"))
+                p["cached"] = True
+                return p
+
+            free_candles = await _fetch_yfinance_candles(meta, norm_iv)
+            free_used_iv = norm_iv
+            fb_used = fallback_reason_flag or is_option_request
+            if not free_candles and norm_iv != "1D":
+                for fb_iv in ("15m", "1D"):
+                    if fb_iv == norm_iv:
+                        continue
+                    try_bars = await _fetch_yfinance_candles(meta, fb_iv)
+                    if try_bars:
+                        free_candles = try_bars
+                        free_used_iv = fb_iv
+                        fb_used = True
+                        break
+
+            free_payload = {
+                "source": "FREE_PREVIEW",
+                "symbol": meta["symbol"],
+                "instrument": "SPOT" if is_option_request else inst_upper,
+                "instrument_key": _to_yfinance_symbol(meta["symbol"]),
+                "interval": free_used_iv,
+                "requested_interval": raw_iv,
+                "requested_instrument": inst_upper,
+                "fallback_used": fb_used,
+                "cached": False,
+                "candles": free_candles,
+            }
+            if free_candles:
+                CANDLE_API_RESPONSE_CACHE[free_cache_key] = (
+                    time.monotonic(),
+                    {
+                        **free_payload,
+                        "candles": [dict(bar) for bar in free_candles],
+                    },
+                )
+                _prune_cache_if_needed(CANDLE_API_RESPONSE_CACHE, ttl_default=900.0)
+            return free_payload
+
+        if not effective_tok:
+            return await _build_free_preview_response(fallback_reason_flag=False)
+
+        resolved_opt_key: Optional[str] = explicit_key or direct_fo_key
+        if not resolved_opt_key and is_option_request:
+            opt_side = inst_upper if inst_upper in ("CE", "PE") else None
+            try:
+                oc_data = await build_live_option_chain(
+                    symbol=meta["symbol"], expiry=expiry
+                )
+                rows = (
+                    oc_data.get("rows")
+                    or oc_data.get("chain")
+                    or oc_data.get("data")
+                    or oc_data.get("strikes")
+                    or []
+                )
+
+                def _extract_key(obj: Any) -> Optional[str]:
+                    if not isinstance(obj, dict):
+                        return None
+                    for k in (
+                        "instrument_key",
+                        "instrumentKey",
+                        "option_instrument_key",
+                        "token",
+                        "instrument_token",
+                        "key",
+                    ):
+                        val = obj.get(k)
+                        if val and str(val).strip():
+                            return str(val).strip()
+                    for sub_k in (
+                        "market_data",
+                        "mkt",
+                        "quote",
+                        "data",
+                        "option",
+                        "contract",
+                    ):
+                        sub = obj.get(sub_k)
+                        if isinstance(sub, dict):
+                            found = _extract_key(sub)
+                            if found:
+                                return found
+                    return None
+
+                if opt_side == "CE":
+                    side_candidates = [("call", "CE"), ("ce", "CE"), ("CE", "CE")]
+                elif opt_side == "PE":
+                    side_candidates = [("put", "PE"), ("pe", "PE"), ("PE", "PE")]
+                else:
+                    side_candidates = [
+                        ("call", "CE"),
+                        ("put", "PE"),
+                        ("ce", "CE"),
+                        ("pe", "PE"),
+                    ]
+
+                ordered_rows = rows
+                if resolved_strike is None and rows:
+                    spot_ref = float(oc_data.get("spot_price") or 0.0)
+                    if spot_ref > 0:
+                        ordered_rows = sorted(
+                            [r for r in rows if isinstance(r, dict)],
+                            key=lambda r: abs(
+                                float(r.get("strike_price") or r.get("strike") or 0.0)
+                                - spot_ref
+                            ),
+                        )
+
+                for row in ordered_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    row_strike = row.get("strike_price") or row.get("strike")
+                    if resolved_strike is not None and row_strike is not None:
+                        try:
+                            if abs(float(row_strike) - float(resolved_strike)) > 1e-6:
+                                continue
+                        except Exception:
+                            continue
+
+                    found_key: Optional[str] = None
+                    for side_key, _ in side_candidates:
+                        found_key = _extract_key(row.get(side_key))
+                        if found_key:
+                            break
+
+                    if found_key:
+                        resolved_opt_key = found_key
+                        break
+            except Exception as e:
+                if _is_auth_error(e):
+                    print(f"[CANDLES_AUTH_FALLBACK] symbol={meta['symbol']} source=FREE_PREVIEW")
+                    return await _build_free_preview_response(fallback_reason_flag=True)
+                print("OPT_KEY_ERR:", repr(e))
+
+            if not resolved_opt_key:
+                try:
+                    client = await get_http_client()
+                    _, _, exp_contracts = await resolve_symbol_expiries(
+                        client, meta["instrument_key"], expiry
+                    )
+                    opt_contracts = [
+                        c
+                        for c in exp_contracts
+                        if (
+                            str(c.get("instrument_type", "")).upper()
+                            in ("CE", "PE", "OPT", "OPTSTK", "OPTIDX")
+                            or str(c.get("option_type", "")).upper() in ("CE", "PE")
+                        )
+                    ]
+                    if opt_side:
+                        opt_contracts = [
+                            c
+                            for c in opt_contracts
+                            if (
+                                str(c.get("option_type", "")).upper() == opt_side
+                                or str(c.get("instrument_type", "")).upper() == opt_side
+                            )
+                        ]
+                    if resolved_strike is not None:
+                        exact = [
+                            c
+                            for c in opt_contracts
+                            if c.get("strike_price") is not None
+                            and abs(float(c["strike_price"]) - float(resolved_strike)) <= 1e-6
+                        ]
+                        if exact:
+                            opt_contracts = exact
+                    if opt_contracts and opt_contracts[0].get("instrument_key"):
+                        resolved_opt_key = str(opt_contracts[0]["instrument_key"]).strip()
+                except Exception as e:
+                    if _is_auth_error(e):
+                        print(f"[CANDLES_AUTH_FALLBACK] symbol={meta['symbol']} source=FREE_PREVIEW")
+                        return await _build_free_preview_response(fallback_reason_flag=True)
+                    print("OPT_CONTRACT_FALLBACK_ERR:", repr(e))
+
+        target_key = resolved_opt_key or meta["instrument_key"]
+        raw_iv = str(interval).strip()
+        norm_iv = _normalize_candle_interval(raw_iv)
+
+        if is_option_request and not resolved_opt_key:
+            used_instrument = "SPOT"
+            fallback_used = True
+        else:
+            used_instrument = inst_upper
+            fallback_used = False
+
+        try:
+            candles = await _fetch_candles_for_target(
+                meta, used_instrument, target_key, norm_iv
+            )
+        except Exception as exc:
+            if _is_auth_error(exc):
+                print(f"[CANDLES_AUTH_FALLBACK] symbol={meta['symbol']} source=FREE_PREVIEW")
+                return await _build_free_preview_response(fallback_reason_flag=True)
+            if cached_api_entry and cached_api_entry[1].get("candles"):
+                stale_payload = dict(cached_api_entry[1])
+                stale_payload["candles"] = [dict(bar) for bar in stale_payload["candles"]]
+                stale_payload["requested_interval"] = raw_iv
+                stale_payload["cached"] = True
+                return stale_payload
+            stale_cc = CANDLE_CACHE.get(f"{target_key}:{norm_iv}")
+            if stale_cc and stale_cc[1]:
+                candles = [dict(bar) for bar in stale_cc[1]]
+            elif _is_rate_limit_error(exc):
+                candles = []
+            else:
+                raise
+        used_interval = norm_iv
+        used_key = target_key
+
+        if not candles:
+            if norm_iv == "1W":
+                fallback_ivs = ["1D", "15m"]
+            elif norm_iv == "1M":
+                fallback_ivs = ["1W", "1D"]
+            elif norm_iv == "1D":
+                fallback_ivs = ["1W", "15m"]
+            elif norm_iv in ("1m", "3m"):
+                fallback_ivs = ["5m", "1D"]
+            else:
+                fallback_ivs = ["15m", "1D"]
+
+            for fb_iv in fallback_ivs:
+                if fb_iv == norm_iv:
+                    continue
+                try:
+                    fb_candles = await _fetch_candles_for_target(
+                        meta, used_instrument, target_key, fb_iv
+                    )
+                except Exception as exc:
+                    if _is_auth_error(exc):
+                        print(f"[CANDLES_AUTH_FALLBACK] symbol={meta['symbol']} source=FREE_PREVIEW")
+                        return await _build_free_preview_response(fallback_reason_flag=True)
+                    raise
+                if fb_candles:
+                    candles = fb_candles
+                    used_interval = fb_iv
+                    fallback_used = True
+                    break
+
+        if not candles and target_key != meta["instrument_key"]:
+            try:
+                spot_candles = await _fetch_candles_for_target(
+                    meta, "SPOT", meta["instrument_key"], norm_iv
+                )
+            except Exception as exc:
+                if _is_auth_error(exc):
+                    print(f"[CANDLES_AUTH_FALLBACK] symbol={meta['symbol']} source=FREE_PREVIEW")
+                    return await _build_free_preview_response(fallback_reason_flag=True)
+                raise
+            if spot_candles:
+                candles = spot_candles
+                used_instrument = "SPOT"
+                used_key = meta["instrument_key"]
+                fallback_used = True
+
+        if not candles and inst_upper != "FUT":
+            try:
+                client = await get_http_client()
+                _, _, fut_contracts = await resolve_symbol_expiries(
+                    client, meta["instrument_key"], expiry
+                )
+                fut_list = [
+                    c
+                    for c in fut_contracts
+                    if str(c.get("instrument_type", "")).upper()
+                    in ("FUT", "FUTIDX", "FUTSTK")
+                ]
+                fut_list.sort(key=lambda c: str(c.get("expiry", "")))
+                if fut_list and fut_list[0].get("instrument_key"):
+                    fut_key = str(fut_list[0]["instrument_key"])
+                    for try_iv in ([norm_iv] if norm_iv == "1D" else [norm_iv, "1D"]):
+                        fb_candles = await _fetch_candles_for_target(
+                            meta, "FUT", fut_key, try_iv
+                        )
+                        if fb_candles:
+                            candles = fb_candles
+                            used_interval = try_iv
+                            used_instrument = "FUT"
+                            used_key = fut_key
+                            fallback_used = True
+                            break
+            except Exception as e:
+                if _is_auth_error(e):
+                    print(f"[CANDLES_AUTH_FALLBACK] symbol={meta['symbol']} source=FREE_PREVIEW")
+                    return await _build_free_preview_response(fallback_reason_flag=True)
+                print("FUT_FALLBACK_ERR:", repr(e))
+
+        if not candles:
+            print(
+                f"[API_CANDLES_EMPTY] symbol={meta.get('symbol')} requested_iv={raw_iv} norm_iv={norm_iv} instrument={used_instrument} key={used_key}"
+            )
+
+        response_payload = {
+            "source": "UPSTOX_LIVE",
+            "symbol": meta["symbol"],
+            "instrument": used_instrument,
+            "instrument_key": used_key,
+            "interval": used_interval,
+            "requested_interval": raw_iv,
+            "requested_instrument": inst_upper,
+            "fallback_used": fallback_used,
+            "cached": False,
+            "candles": candles,
+        }
+        if candles:
+            CANDLE_API_RESPONSE_CACHE[api_cache_key] = (
+                time.monotonic(),
+                {
+                    **response_payload,
+                    "candles": [dict(bar) for bar in candles],
+                },
+            )
+            _prune_cache_if_needed(CANDLE_API_RESPONSE_CACHE, ttl_default=900.0)
+        return response_payload
+    finally:
+        _UPSTOX_TOKEN_CTX.reset(ctx_reset)
+
+
+# =====================================================================
+# Chartink-Style Dynamic Scanner Engine
+# =====================================================================
+
+
+class ScannerOperand(BaseModel):
+    kind: str = Field("indicator")
+    timeframe: str = Field("1D")
+    metric: str = Field("close")
+    period: int = Field(20, ge=1, le=250)
+    offset: int = Field(0, ge=0, le=100)
+    value: float = Field(0.0)
+    multiplier: float = Field(1.0)
+    add: float = Field(0.0)
+
+
+class ScannerCondition(BaseModel):
+    enabled: bool = True
+    logic_to_next: str = Field("AND")
+    left: ScannerOperand
+    operator: str = Field("gt")
+    right: ScannerOperand
+
+
+class ScannerRunRequest(BaseModel):
+    segment: str = Field("FNO_STOCKS")
+    match_mode: str = Field("ALL")
+    conditions: List[ScannerCondition] = Field(default_factory=list)
+    limit: int = Field(50, ge=1, le=250)
+
+
+def _normalize_tf(tf: str) -> str:
+    raw = str(tf or "1D").strip()
+    norm = _normalize_candle_interval(raw)
+    if norm in ("1D", "1W", "1M", "4H", "2H", "1H", "30m", "15m", "5m", "3m", "1m"):
+        return norm
+    return "1D"
+
+
+def _calc_sma(values: List[float], period: int, idx: int) -> Optional[float]:
+    if idx < 0 or idx >= len(values) or idx + 1 < period:
+        return None
+    window = values[idx + 1 - period : idx + 1]
+    return sum(window) / float(period)
+
+
+def _calc_hh(highs: List[float], period: int, idx: int) -> Optional[float]:
+    if idx < 0 or idx >= len(highs) or idx + 1 < period:
+        return None
+    window = highs[idx + 1 - period : idx + 1]
+    return max(window) if window else None
+
+
+def _calc_ema(values: List[float], period: int, idx: int) -> Optional[float]:
+    if idx < 0 or idx >= len(values) or len(values) < period:
+        return None
+    k = 2.0 / (period + 1.0)
+    ema = sum(values[:period]) / float(period)
+    for i in range(period, idx + 1):
+        ema = (values[i] - ema) * k + ema
+    return ema
+
+
+def _calc_rsi(closes: List[float], period: int, idx: int) -> Optional[float]:
+    if idx < period or idx >= len(closes):
+        return None
+    gains: List[float] = []
+    losses: List[float] = []
+    for i in range(1, idx + 1):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(max(-diff, 0.0))
+    if len(gains) < period:
+        return None
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def _calc_vwap_series(candles: List[Dict[str, Any]]) -> List[float]:
+    cum_pv = 0.0
+    cum_vol = 0.0
+    out: List[float] = []
+    for c in candles:
+        tp = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
+        vol = float(c.get("volume") or 0.0)
+        cum_pv += tp * vol
+        cum_vol += vol
+        out.append((cum_pv / cum_vol) if cum_vol > 0 else float(c["close"]))
+    return out
+
+
+def _eval_operand_series(
+    candles_by_tf: Dict[str, List[Dict[str, Any]]],
+    op: ScannerOperand,
+) -> List[Optional[float]]:
+    if op.kind.lower() == "number":
+        val = float(op.value) * float(op.multiplier) + float(op.add)
+        return [val]
+
+    tf = _normalize_tf(op.timeframe)
+    candles = candles_by_tf.get(tf) or []
+    n = len(candles)
+    if n == 0:
+        return []
+
+    metric = str(op.metric or "close").strip().lower()
+    opens = [float(c["open"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    closes = [float(c["close"]) for c in candles]
+    volumes = [float(c.get("volume") or 0.0) for c in candles]
+    ranges = [float(c["high"]) - float(c["low"]) for c in candles]
+    vwaps = _calc_vwap_series(candles) if metric == "vwap" else []
+
+    series: List[Optional[float]] = [None] * n
+    for i in range(n):
+        src_idx = i - int(op.offset or 0)
+        if src_idx < 0:
+            continue
+
+        raw_val: Optional[float] = None
+        if metric == "open":
+            raw_val = opens[src_idx]
+        elif metric == "high":
+            raw_val = highs[src_idx]
+        elif metric == "low":
+            raw_val = lows[src_idx]
+        elif metric == "close":
+            raw_val = closes[src_idx]
+        elif metric == "volume":
+            raw_val = volumes[src_idx]
+        elif metric == "range":
+            raw_val = ranges[src_idx]
+        elif metric == "vwap":
+            raw_val = vwaps[src_idx] if src_idx < len(vwaps) else None
+        elif metric in ("hh", "highest_high"):
+            raw_val = _calc_hh(highs, int(op.period or 20), src_idx)
+        elif metric == "sma":
+            raw_val = _calc_sma(closes, int(op.period or 20), src_idx)
+        elif metric == "ema":
+            raw_val = _calc_ema(closes, int(op.period or 20), src_idx)
+        elif metric == "rsi":
+            raw_val = _calc_rsi(closes, int(op.period or 14), src_idx)
+
+        if raw_val is not None:
+            series[i] = raw_val * float(op.multiplier) + float(op.add)
+
+    return series
+
+
+def _compare_values(
+    op_code: str,
+    l_curr: Optional[float],
+    r_curr: Optional[float],
+    l_prev: Optional[float],
+    r_prev: Optional[float],
+) -> bool:
+    if l_curr is None or r_curr is None:
+        return False
+
+    code = str(op_code or "gt").strip().lower()
+    if code in ("gt", ">"):
+        return l_curr > r_curr
+    if code in ("lt", "<"):
+        return l_curr < r_curr
+    if code in ("gte", ">="):
+        return l_curr >= r_curr
+    if code in ("lte", "<="):
+        return l_curr <= r_curr
+    if code in ("eq", "=="):
+        return abs(l_curr - r_curr) <= 1e-6
+    if code in ("cross_above", "crosses_above"):
+        if l_prev is None or r_prev is None:
+            return False
+        return l_prev <= r_prev and l_curr > r_curr
+    if code in ("cross_below", "crosses_below"):
+        if l_prev is None or r_prev is None:
+            return False
+        return l_prev >= r_prev and l_curr < r_curr
+    return False
+
+
+def _evaluate_condition(
+    candles_by_tf: Dict[str, List[Dict[str, Any]]],
+    cond: ScannerCondition,
+) -> bool:
+    if not cond.enabled:
+        return True
+
+    l_series = _eval_operand_series(candles_by_tf, cond.left)
+    r_series = _eval_operand_series(candles_by_tf, cond.right)
+    if not l_series or not r_series:
+        return False
+
+    l_curr = l_series[-1]
+    l_prev = l_series[-2] if len(l_series) >= 2 else None
+
+    if len(r_series) == 1:
+        r_curr = r_series[0]
+        r_prev = r_series[0]
+    else:
+        r_curr = r_series[-1]
+        r_prev = r_series[-2] if len(r_series) >= 2 else None
+
+    return _compare_values(cond.operator, l_curr, r_curr, l_prev, r_prev)
+
+
+def _has_fresh_scanner_cache(meta: Dict[str, Any], tf: str) -> bool:
+    norm_tf = _normalize_tf(tf)
+    tok_scope = _token_fingerprint(resolve_effective_upstox_token())
+    cache_key = (tok_scope, meta["symbol"], norm_tf)
+    now_ts = time.monotonic()
+    cached = SCANNER_CACHE.get(cache_key)
+    if cached and cached[1] and (now_ts - cached[0]) < SCANNER_CACHE_TTL_SEC:
+        return True
+    cc_key = f"{tok_scope}:{meta['instrument_key']}:{norm_tf}"
+    cc_entry = CANDLE_CACHE.get(cc_key)
+    if cc_entry and cc_entry[1] and (now_ts - cc_entry[0]) < SCANNER_CACHE_TTL_SEC:
+        SCANNER_CACHE[cache_key] = (cc_entry[0], [dict(bar) for bar in cc_entry[1]])
+        return True
+    return False
+
+
+def _get_cached_only_candles(meta: Dict[str, Any], tf: str) -> List[Dict[str, Any]]:
+    norm_tf = _normalize_tf(tf)
+    tok_scope = _token_fingerprint(resolve_effective_upstox_token())
+    cache_key = (tok_scope, meta["symbol"], norm_tf)
+    cached = SCANNER_CACHE.get(cache_key)
+    if cached and cached[1]:
+        return cached[1]
+    cc_key = f"{tok_scope}:{meta['instrument_key']}:{norm_tf}"
+    cc_entry = CANDLE_CACHE.get(cc_key)
+    if cc_entry and cc_entry[1]:
+        SCANNER_CACHE[cache_key] = (cc_entry[0], [dict(bar) for bar in cc_entry[1]])
+        return cc_entry[1]
+    return []
+
+
+async def _get_cached_candles(
+    meta: Dict[str, Any],
+    tf: str,
+    allow_live: bool = True,
+    allow_stale_on_error: bool = True,
+) -> List[Dict[str, Any]]:
+    norm_tf = _normalize_tf(tf)
+    tok_scope = _token_fingerprint(resolve_effective_upstox_token())
+    cache_key = (tok_scope, meta["symbol"], norm_tf)
+    now_ts = time.monotonic()
+    cached = SCANNER_CACHE.get(cache_key)
+    if cached and cached[1] and (now_ts - cached[0]) < SCANNER_CACHE_TTL_SEC:
+        return cached[1]
+
+    cc_key = f"{tok_scope}:{meta['instrument_key']}:{norm_tf}"
+    cc_entry = CANDLE_CACHE.get(cc_key)
+    if cc_entry and cc_entry[1] and (now_ts - cc_entry[0]) < SCANNER_CACHE_TTL_SEC:
+        bars = [dict(bar) for bar in cc_entry[1]]
+        SCANNER_CACHE[cache_key] = (cc_entry[0], bars)
+        return bars
+
+    if not allow_live:
+        return _get_cached_only_candles(meta, norm_tf) if allow_stale_on_error else []
+
+    try:
+        candles = await _fetch_candles_for_target(
+            meta, "SPOT", meta["instrument_key"], norm_tf
+        )
+        if candles:
+            SCANNER_CACHE[cache_key] = (time.monotonic(), candles)
+            _prune_cache_if_needed(SCANNER_CACHE, ttl_default=900.0)
+        return candles
+    except Exception as exc:
+        if _is_auth_error(exc):
+            raise
+        if allow_stale_on_error:
+            stale = _get_cached_only_candles(meta, norm_tf)
+            if stale:
+                return stale
+        raise
+
+
+def _has_fresh_free_scanner_cache(meta: Dict[str, Any], tf: str) -> bool:
+    norm_tf = _normalize_tf(tf)
+    sym = meta["symbol"]
+    now_ts = time.monotonic()
+    cached = FREE_SCANNER_CACHE.get((sym, norm_tf))
+    if cached and cached[1] and (now_ts - cached[0]) < SCANNER_CACHE_TTL_SEC:
+        return True
+    fc_entry = FREE_CANDLE_CACHE.get(f"FREE:{sym}:{norm_tf}")
+    if fc_entry and fc_entry[1] and (now_ts - fc_entry[0]) < SCANNER_CACHE_TTL_SEC:
+        FREE_SCANNER_CACHE[(sym, norm_tf)] = (
+            fc_entry[0],
+            [dict(bar) for bar in fc_entry[1]],
+        )
+        return True
+    return False
+
+
+def _get_cached_free_only_candles(meta: Dict[str, Any], tf: str) -> List[Dict[str, Any]]:
+    norm_tf = _normalize_tf(tf)
+    sym = meta["symbol"]
+    cached = FREE_SCANNER_CACHE.get((sym, norm_tf))
+    if cached and cached[1]:
+        return cached[1]
+    fc_entry = FREE_CANDLE_CACHE.get(f"FREE:{sym}:{norm_tf}")
+    if fc_entry and fc_entry[1]:
+        FREE_SCANNER_CACHE[(sym, norm_tf)] = (
+            fc_entry[0],
+            [dict(bar) for bar in fc_entry[1]],
+        )
+        return fc_entry[1]
+    return []
+
+
+async def _get_cached_free_candles(
+    meta: Dict[str, Any],
+    tf: str,
+    allow_live: bool = True,
+    allow_stale_on_error: bool = True,
+) -> List[Dict[str, Any]]:
+    norm_tf = _normalize_tf(tf)
+    sym = meta["symbol"]
+    cache_key = (sym, norm_tf)
+    now_ts = time.monotonic()
+    cached = FREE_SCANNER_CACHE.get(cache_key)
+    if cached and cached[1] and (now_ts - cached[0]) < SCANNER_CACHE_TTL_SEC:
+        return cached[1]
+
+    fc_entry = FREE_CANDLE_CACHE.get(f"FREE:{sym}:{norm_tf}")
+    if fc_entry and fc_entry[1] and (now_ts - fc_entry[0]) < SCANNER_CACHE_TTL_SEC:
+        bars = [dict(bar) for bar in fc_entry[1]]
+        FREE_SCANNER_CACHE[cache_key] = (fc_entry[0], bars)
+        return bars
+
+    if not allow_live:
+        return _get_cached_free_only_candles(meta, norm_tf) if allow_stale_on_error else []
+
+    try:
+        candles = await _fetch_yfinance_candles(meta, norm_tf)
+        if candles:
+            FREE_SCANNER_CACHE[cache_key] = (time.monotonic(), candles)
+            _prune_cache_if_needed(FREE_SCANNER_CACHE, ttl_default=900.0)
+        return candles
+    except Exception:
+        if allow_stale_on_error:
+            stale = _get_cached_free_only_candles(meta, norm_tf)
+            if stale:
+                return stale
+        return []
+
+
+def _build_stock_summary(
+    meta: Dict[str, Any],
+    daily_candles: List[Dict[str, Any]],
+    fallback_candles: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    ltp = 0.0
+    prev_close = 0.0
+    chg_pct = 0.0
+    vol = 0
+    range_today = 0.0
+    range_1d = 0.0
+
+    if daily_candles:
+        last_c = daily_candles[-1]
+        ltp = float(last_c["close"])
+        vol = int(last_c.get("volume") or 0)
+        range_today = round(float(last_c["high"]) - float(last_c["low"]), 2)
+        if len(daily_candles) >= 2:
+            prev_c = daily_candles[-2]
+            prev_close = float(prev_c["close"])
+            range_1d = round(float(prev_c["high"]) - float(prev_c["low"]), 2)
+            if prev_close > 0:
+                chg_pct = round(((ltp - prev_close) / prev_close) * 100.0, 2)
+    elif fallback_candles:
+        by_day: Dict[str, List[Dict[str, Any]]] = {}
+        for bar in fallback_candles:
+            t_val = bar.get("time")
+            if isinstance(t_val, (int, float)):
+                day_key = datetime.fromtimestamp(int(t_val), tz=IST).strftime("%Y-%m-%d")
+            else:
+                day_key = str(t_val or "")[:10]
+            if day_key:
+                by_day.setdefault(day_key, []).append(bar)
+
+        sorted_days = sorted(by_day.keys())
+        if sorted_days:
+            today_bars = by_day[sorted_days[-1]]
+            ltp = float(today_bars[-1]["close"])
+            vol = sum(int(b.get("volume") or 0) for b in today_bars)
+            range_today = round(
+                max(float(b["high"]) for b in today_bars)
+                - min(float(b["low"]) for b in today_bars),
+                2,
+            )
+            if len(sorted_days) >= 2:
+                prev_bars = by_day[sorted_days[-2]]
+                prev_close = float(prev_bars[-1]["close"])
+                range_1d = round(
+                    max(float(b["high"]) for b in prev_bars)
+                    - min(float(b["low"]) for b in prev_bars),
+                    2,
+                )
+            else:
+                prev_close = float(today_bars[0]["open"])
+            if prev_close > 0:
+                chg_pct = round(((ltp - prev_close) / prev_close) * 100.0, 2)
+
+    return {
+        "symbol": meta["symbol"],
+        "name": meta["name"],
+        "segment": meta["segment"],
+        "ltp": round(ltp, 2),
+        "prev_close": round(prev_close, 2),
+        "chg_pct": chg_pct,
+        "volume": vol,
+        "range_today": range_today,
+        "range_1d": range_1d,
+    }
+
+
+@app.get("/api/scanner/meta")
+def get_scanner_meta():
+    return {
+        "segments": ["FNO_STOCKS", "FNO_INDICES", "ALL_FNO"],
+        "timeframes": ["1D", "1W", "1M", "1H", "15m", "5m", "1m"],
+        "metrics": [
+            "close",
+            "open",
+            "high",
+            "low",
+            "volume",
+            "range",
+            "hh",
+            "sma",
+            "ema",
+            "rsi",
+            "vwap",
+        ],
+        "operators": [
+            {"id": "gt", "label": "Greater than (>)"},
+            {"id": "lt", "label": "Less than (<)"},
+            {"id": "gte", "label": "Greater or equal (>=)"},
+            {"id": "lte", "label": "Less or equal (<=)"},
+            {"id": "eq", "label": "Equal (=)"},
+            {"id": "cross_above", "label": "Crosses Above"},
+            {"id": "cross_below", "label": "Crosses Below"},
+        ],
+    }
+
+
+@app.get("/api/scanner/presets")
+def get_scanner_presets():
+    nr7_conditions = [
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "range",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "range",
+                "period": 20,
+                "offset": d,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        }
+        for d in range(1, 8)
+    ] + [
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "close",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "open",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "close",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "close",
+                "period": 20,
+                "offset": 1,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "1W",
+                "metric": "close",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "1W",
+                "metric": "open",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "1M",
+                "metric": "close",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "1M",
+                "metric": "open",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "volume",
+                "period": 20,
+                "offset": 1,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "number",
+                "timeframe": "1D",
+                "metric": "close",
+                "period": 20,
+                "offset": 0,
+                "value": 10000.0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "sma",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "sma",
+                "period": 40,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "sma",
+                "period": 40,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "sma",
+                "period": 60,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "volume",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "1D",
+                "metric": "volume",
+                "period": 20,
+                "offset": 1,
+                "multiplier": 1.25,
+                "add": 0.0,
+            },
+        },
+    ]
+
+    m_pattern_conditions = [
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "high",
+                "period": 20,
+                "offset": 6,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "low",
+                "period": 20,
+                "offset": 4,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "low",
+                "period": 20,
+                "offset": 4,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "lt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "high",
+                "period": 20,
+                "offset": 2,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "high",
+                "period": 20,
+                "offset": 1,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "lt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "high",
+                "period": 20,
+                "offset": 2,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "close",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "lt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "low",
+                "period": 20,
+                "offset": 4,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+        {
+            "enabled": True,
+            "logic_to_next": "AND",
+            "left": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "volume",
+                "period": 20,
+                "offset": 0,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+            "operator": "gt",
+            "right": {
+                "kind": "indicator",
+                "timeframe": "15m",
+                "metric": "volume",
+                "period": 20,
+                "offset": 1,
+                "multiplier": 1.0,
+                "add": 0.0,
+            },
+        },
+    ]
+
+    return {
+        "presets": [
+            {
+                "id": "nr7_bullish_breakout",
+                "name": "NR7 Range Expansion + SMA + Volume Surge",
+                "segment": "FNO_STOCKS",
+                "match_mode": "ALL",
+                "conditions": nr7_conditions,
+            },
+            {
+                "id": "m_pattern_breakdown_15m",
+                "name": "M-Pattern Breakdown + Volume (15m)",
+                "segment": "FNO_STOCKS",
+                "match_mode": "ALL",
+                "conditions": m_pattern_conditions,
+            },
+            {
+                "id": "ema_20_50_cross",
+                "name": "15m EMA(20) Crosses Above EMA(50)",
+                "segment": "FNO_STOCKS",
+                "match_mode": "ALL",
+                "conditions": [
+                    {
+                        "enabled": True,
+                        "logic_to_next": "AND",
+                        "left": {
+                            "kind": "indicator",
+                            "timeframe": "15m",
+                            "metric": "ema",
+                            "period": 20,
+                            "offset": 0,
+                            "multiplier": 1.0,
+                            "add": 0.0,
+                        },
+                        "operator": "cross_above",
+                        "right": {
+                            "kind": "indicator",
+                            "timeframe": "15m",
+                            "metric": "ema",
+                            "period": 50,
+                            "offset": 0,
+                            "multiplier": 1.0,
+                            "add": 0.0,
+                        },
+                    }
+                ],
+            },
+        ]
+    }
+
+
+@app.post("/api/scanner/run")
+async def run_dynamic_scanner(
+    req: ScannerRunRequest,
+    x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+):
+    global _ACTIVE_SCANNER_RUNS
+    effective_tok = resolve_effective_upstox_token(x_upstox_token)
+    ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
+    try:
+        await sync_fno_stocks_from_upstox(force=False)
+
+        seg = str(req.segment or "FNO_STOCKS").strip().upper()
+        if seg == "FNO_INDICES":
+            universe = FNO_INDICES
+        elif seg == "ALL_FNO":
+            universe = FNO_INDICES + FNO_STOCKS
+        else:
+            universe = FNO_STOCKS
+
+        active_conds = [c for c in req.conditions if c.enabled]
+        needed_tfs: Set[str] = set()
+        for c in active_conds:
+            if c.left.kind.lower() != "number":
+                needed_tfs.add(_normalize_tf(c.left.timeframe))
+            if c.right.kind.lower() != "number":
+                needed_tfs.add(_normalize_tf(c.right.timeframe))
+        if not needed_tfs:
+            needed_tfs.add("1D")
+
+        primary_tf = "1D" if "1D" in needed_tfs else sorted(needed_tfs)[0]
+        scan_start = time.monotonic()
+        deadline = scan_start + SCANNER_RUN_TIMEOUT_SEC
+
+        def _evaluate_stock(candles_by_tf: Dict[str, List[Dict[str, Any]]]) -> bool:
+            if not active_conds:
+                return bool(candles_by_tf.get(primary_tf))
+            mode = str(req.match_mode or "ALL").strip().upper()
+            if mode == "ANY":
+                return any(_evaluate_condition(candles_by_tf, c) for c in active_conds)
+            acc = _evaluate_condition(candles_by_tf, active_conds[0])
+            for idx in range(1, len(active_conds)):
+                prev_logic = str(active_conds[idx - 1].logic_to_next or "AND").upper()
+                curr_res = _evaluate_condition(candles_by_tf, active_conds[idx])
+                if prev_logic == "OR":
+                    acc = acc or curr_res
+                else:
+                    acc = acc and curr_res
+            return acc
+
+        async def _execute_scan(use_free_feed: bool) -> Dict[str, Any]:
+            sem = asyncio.Semaphore(SCANNER_CONCURRENCY)
+            scanned_symbols: Set[str] = set()
+            matched_entries: List[Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]]]] = []
+            rate_limited_mid_scan = False
+            timed_out_early = False
+            auth_error: Optional[Exception] = None
+
+            has_fresh_fn = _has_fresh_free_scanner_cache if use_free_feed else _has_fresh_scanner_cache
+            cached_only_fn = _get_cached_free_only_candles if use_free_feed else _get_cached_only_candles
+            cached_live_fn = _get_cached_free_candles if use_free_feed else _get_cached_candles
+
+            async def _scan_one(meta: Dict[str, Any], live_fetch: bool) -> None:
+                nonlocal rate_limited_mid_scan, auth_error
+                sym = meta["symbol"]
+                if sym in scanned_symbols:
+                    return
+
+                all_cached = all(has_fresh_fn(meta, tf) for tf in needed_tfs)
+                candles_by_tf: Dict[str, List[Dict[str, Any]]] = {}
+
+                if all_cached or not live_fetch:
+                    for tf in needed_tfs:
+                        candles_by_tf[tf] = cached_only_fn(meta, tf)
+                else:
+                    async with sem:
+                        if sym in scanned_symbols:
+                            return
+                        use_live = not rate_limited_mid_scan and (deadline - time.monotonic()) > 0.75
+                        for tf in needed_tfs:
+                            if not use_live:
+                                candles_by_tf[tf] = cached_only_fn(meta, tf)
+                                continue
+                            try:
+                                candles_by_tf[tf] = await cached_live_fn(
+                                    meta, tf, allow_live=True, allow_stale_on_error=True
+                                )
+                            except Exception as exc:
+                                if not use_free_feed and _is_auth_error(exc):
+                                    auth_error = exc
+                                    raise
+                                if _is_rate_limit_error(exc):
+                                    rate_limited_mid_scan = True
+                                candles_by_tf[tf] = cached_only_fn(meta, tf)
+
+                if sym not in scanned_symbols:
+                    scanned_symbols.add(sym)
+                    if _evaluate_stock(candles_by_tf):
+                        matched_entries.append((meta, candles_by_tf))
+
+            for batch_start in range(0, len(universe), SCANNER_BATCH_SIZE):
+                batch = universe[batch_start : batch_start + SCANNER_BATCH_SIZE]
+                remaining = deadline - time.monotonic()
+                if rate_limited_mid_scan or remaining <= 1.0:
+                    if remaining <= 1.0:
+                        timed_out_early = True
+                    for item in universe[batch_start:]:
+                        await _scan_one(item, live_fetch=False)
+                    break
+
+                tasks = [
+                    asyncio.create_task(_scan_one(item, live_fetch=True)) for item in batch
+                ]
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    timed_out_early = True
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    for item in universe:
+                        if item["symbol"] not in scanned_symbols:
+                            await _scan_one(item, live_fetch=False)
+                    break
+
+                if auth_error is not None:
+                    raise auth_error
+
+            matches: List[Dict[str, Any]] = []
+            for meta, candles_by_tf in matched_entries:
+                daily_candles = candles_by_tf.get("1D") or cached_only_fn(meta, "1D")
+                summary = _build_stock_summary(
+                    meta,
+                    daily_candles,
+                    fallback_candles=candles_by_tf.get(primary_tf),
+                )
+                matches.append(summary)
+
+            matches.sort(key=lambda x: abs(float(x.get("chg_pct") or 0.0)), reverse=True)
+
+            return {
+                "source": "FREE_PREVIEW" if use_free_feed else "UPSTOX_LIVE_SCANNER",
+                "segment": seg,
+                "match_mode": req.match_mode,
+                "total_scanned": len(scanned_symbols),
+                "universe_size": len(universe),
+                "matched_count": len(matches[: req.limit]),
+                "timeframes_used": sorted(needed_tfs),
+                "partial": bool(timed_out_early or rate_limited_mid_scan),
+                "timed_out_early": timed_out_early,
+                "rate_limited": rate_limited_mid_scan,
+                "elapsed_ms": int((time.monotonic() - scan_start) * 1000),
+                "matches": matches[: req.limit],
+            }
+
+        _ACTIVE_SCANNER_RUNS += 1
+        try:
+            if not effective_tok:
+                return await _execute_scan(use_free_feed=True)
+            try:
+                return await _execute_scan(use_free_feed=False)
+            except Exception as exc:
+                if _is_auth_error(exc):
+                    print("[SCANNER_AUTH_FALLBACK] Upstox unauthorized; switching scan to FREE_PREVIEW")
+                    return await _execute_scan(use_free_feed=True)
+                raise
+        finally:
+            _ACTIVE_SCANNER_RUNS = max(0, _ACTIVE_SCANNER_RUNS - 1)
+    finally:
+        _UPSTOX_TOKEN_CTX.reset(ctx_reset)
