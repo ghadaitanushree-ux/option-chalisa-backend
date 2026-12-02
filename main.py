@@ -1400,7 +1400,11 @@ async def _build_free_option_chain_fallback(
 
     pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
     return {
-        "source": "FREE_PREVIEW",
+        "source": "YAHOO_NSE_DELAYED",
+        "spot_source": "YAHOO_NSE_DELAYED",
+        "feed_status": "GREEN_DELAYED",
+        "delayed_feed": True,
+        "oi_estimated": True,
         "fallback_used": True,
         "auth_fallback": auth_fallback,
         "symbol": meta["symbol"],
@@ -2957,7 +2961,9 @@ async def get_live_candles(
                         break
 
             free_payload = {
-                "source": "FREE_PREVIEW",
+                "source": "YAHOO_NSE_DELAYED" if free_candles else "FREE_PREVIEW",
+                "feed_status": "GREEN_DELAYED" if free_candles else "FALLBACK",
+                "delayed_feed": bool(free_candles),
                 "symbol": meta["symbol"],
                 "instrument": "SPOT" if is_option_request else inst_upper,
                 "instrument_key": _to_yfinance_symbol(meta["symbol"]),
