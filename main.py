@@ -635,16 +635,7 @@ async def sync_fno_stocks_from_upstox(force: bool = False) -> None:
                     or seg == "NSE_EQ"
                     or ikey.startswith("NSE_EQ|")
                 ) and inst_type in ("", "EQ", "EQUITY")
-                is_clean_equity_isin = (
-                    ikey.startswith("NSE_EQ|")
-                    and not ikey.startswith("NSE_EQ|IN0")
-                    and not ikey.startswith("NSE_EQ|INF")
-                )
-                if (
-                    is_eq_row
-                    and is_clean_equity_isin
-                    and _is_clean_equity_ticker(tsym, index_names)
-                ):
+                if is_eq_row and ikey.startswith("NSE_EQ|") and _is_clean_equity_ticker(tsym, index_names):
                     eq_key_map[tsym] = ikey
                     if name:
                         eq_name_map[tsym] = name
@@ -706,19 +697,11 @@ async def sync_fno_stocks_from_upstox(force: bool = False) -> None:
                     if fno_candidate_lots[underlying] <= 0:
                         fno_candidate_lots[underlying] = lot_val
 
-            # Require verified NSE_EQ equity match whenever NSE_EQ rows were parsed
-            if eq_key_map:
-                fno_symbols = {
-                    sym
-                    for sym in fno_candidate_lots
-                    if sym in eq_key_map and _is_clean_equity_ticker(sym, index_names)
-                }
-            else:
-                fno_symbols = {
-                    sym
-                    for sym in fno_candidate_lots
-                    if _is_clean_equity_ticker(sym, index_names)
-                }
+            fno_symbols = {
+                sym
+                for sym in fno_candidate_lots
+                if _is_clean_equity_ticker(sym, index_names)
+            }
 
             if next_fo_key_map:
                 FO_SYMBOL_KEY_MAP = next_fo_key_map
@@ -1189,8 +1172,57 @@ async def _fetch_direct_yahoo_candles(
     return []
 
 
+async def _fetch_bse_sensex_spot() -> Optional[float]:
+    client = await get_http_client()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.bseindia.com/",
+        "Origin": "https://www.bseindia.com",
+    }
+    bse_urls = [
+        "https://api.bseindia.com/BseIndiaAPI/api/GetSensexData/w",
+        "https://api.bseindia.com/BseIndiaAPI/api/IndexHeader/w?Indx_code=16",
+    ]
+    for url in bse_urls:
+        try:
+            resp = await client.get(url, headers=headers, timeout=10.0)
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            if isinstance(payload, dict):
+                for key in ("ltp", "LTP", "CurrValue", "currvalue", "LastTradedPrice"):
+                    raw_v = payload.get(key)
+                    if raw_v is not None:
+                        cleaned = str(raw_v).replace(",", "").strip()
+                        val = float(cleaned)
+                        if val > 10000:
+                            return val
+                dr = payload.get("Data") or payload.get("data") or []
+                if isinstance(dr, list) and dr:
+                    for item in dr:
+                        if isinstance(item, dict):
+                            for k in ("ltp", "LTP", "CurrValue", "currvalue"):
+                                if item.get(k) is not None:
+                                    val = float(str(item[k]).replace(",", "").strip())
+                                    if val > 10000:
+                                        return val
+        except Exception as exc:
+            print(f"[BSE_SENSEX_ERR] url={url} err={repr(exc)}")
+    return None
+
+
 async def _fetch_nse_spot_price(symbol: str) -> Optional[float]:
     sym = str(symbol or "").strip().upper()
+    if sym in ("SENSEX", "BSESN", "^BSESN"):
+        bse_val = await _fetch_bse_sensex_spot()
+        if bse_val is not None and bse_val > 0:
+            return bse_val
+        return None
+
     client = await get_http_client()
     headers = {
         "User-Agent": (
@@ -1245,23 +1277,29 @@ async def _fetch_nse_spot_price(symbol: str) -> Optional[float]:
 
 async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
     sym = str(meta.get("symbol") or "NIFTY").strip().upper()
-    default_spot = (
-        25670.0
-        if sym in ("NIFTY", "NIFTY50", "NIFTY 50")
-        else (52500.0 if sym == "BANKNIFTY" else 1200.0)
-    )
+    if sym in ("NIFTY", "NIFTY50", "NIFTY 50"):
+        default_spot = 25670.0
+    elif sym == "BANKNIFTY":
+        default_spot = 52500.0
+    elif sym in ("SENSEX", "BSESN", "^BSESN"):
+        default_spot = 81500.0
+    else:
+        default_spot = 1200.0
+
     try:
         bars = await _fetch_yfinance_candles(meta, "15m")
         if not bars:
             bars = await _fetch_yfinance_candles(meta, "1D")
         if bars:
-            return float(bars[-1]["close"])
+            val = float(bars[-1]["close"])
+            if val > 0:
+                return val
     except Exception:
         pass
 
-    nse_val = await _fetch_nse_spot_price(sym)
-    if nse_val is not None and nse_val > 0:
-        return nse_val
+    spot_val = await _fetch_nse_spot_price(sym)
+    if spot_val is not None and spot_val > 0:
+        return spot_val
 
     return default_spot
 
@@ -2058,17 +2096,21 @@ _YFINANCE_INDEX_MAP: Dict[str, str] = {
     "NIFTY FIN SERVICE": "NIFTY_FIN_SERVICE.NS",
     "MIDCPNIFTY": "NIFTY_MID_SELECT.NS",
     "NIFTYNXT50": "^NSMIDCP",
+    "NIFTYNEXT50": "^NSMIDCP",
     "SENSEX": "^BSESN",
+    "NIFTYIT": "^CNXIT",
+    "INDIAVIX": "^INDIAVIX",
 }
 
 
 def _to_yfinance_symbol(symbol: str) -> str:
-    sym = str(symbol or "NIFTY").strip().upper()
-    if sym in _YFINANCE_INDEX_MAP:
-        return _YFINANCE_INDEX_MAP[sym]
-    if sym.endswith(".NS") or sym.endswith(".BO") or sym.startswith("^"):
+    sym = str(symbol or "NIFTY").strip()
+    sym_up = sym.upper()
+    if sym_up in _YFINANCE_INDEX_MAP:
+        return _YFINANCE_INDEX_MAP[sym_up]
+    if sym_up.endswith(".NS") or sym_up.endswith(".BO") or sym.startswith("^"):
         return sym
-    return f"{sym}.NS"
+    return f"{sym_up}.NS"
 
 
 def _get_yfinance_semaphore() -> asyncio.Semaphore:
