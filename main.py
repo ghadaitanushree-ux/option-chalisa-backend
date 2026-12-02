@@ -1095,6 +1095,177 @@ def _get_default_expiries(now_ist: Optional[datetime] = None) -> List[str]:
     ]
 
 
+async def _fetch_direct_yahoo_candles(
+    yf_symbol: str, norm_iv: str
+) -> List[Dict[str, Any]]:
+    iv_lower = norm_iv.lower()
+    spec_map: Dict[str, Tuple[str, str, bool]] = {
+        "1m": ("1m", "5d", False),
+        "3m": ("1m", "5d", False),
+        "5m": ("5m", "15d", False),
+        "15m": ("15m", "30d", False),
+        "30m": ("30m", "30d", False),
+        "1h": ("60m", "60d", False),
+        "2h": ("60m", "60d", False),
+        "4h": ("60m", "60d", False),
+        "1d": ("1d", "2y", True),
+        "1w": ("1wk", "5y", True),
+    }
+    if norm_iv == "1M":
+        yf_interval, yf_range, is_daily = ("1mo", "10y", True)
+    else:
+        yf_interval, yf_range, is_daily = spec_map.get(iv_lower, ("1d", "2y", True))
+
+    client = await get_http_client()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json,text/plain,*/*",
+    }
+    encoded_sym = quote(yf_symbol, safe="")
+    urls = [
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_interval}&range={yf_range}",
+        f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_interval}&range={yf_range}",
+    ]
+
+    for url in urls:
+        try:
+            resp = await client.get(url, headers=headers, timeout=12.0)
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            result_list = ((data.get("chart") or {}).get("result")) or []
+            if not result_list:
+                continue
+            res = result_list[0]
+            timestamps = res.get("timestamp") or []
+            quote_arr = ((res.get("indicators") or {}).get("quote")) or []
+            if not timestamps or not quote_arr:
+                continue
+            q0 = quote_arr[0]
+            opens = q0.get("open") or []
+            highs = q0.get("high") or []
+            lows = q0.get("low") or []
+            closes = q0.get("close") or []
+            vols = q0.get("volume") or []
+
+            candles: List[Dict[str, Any]] = []
+            seen_times: Set[Any] = set()
+            for idx_t, ts in enumerate(timestamps):
+                if idx_t >= len(closes) or closes[idx_t] is None:
+                    continue
+                o_v = opens[idx_t] if idx_t < len(opens) and opens[idx_t] is not None else closes[idx_t]
+                h_v = highs[idx_t] if idx_t < len(highs) and highs[idx_t] is not None else closes[idx_t]
+                l_v = lows[idx_t] if idx_t < len(lows) and lows[idx_t] is not None else closes[idx_t]
+                c_v = float(closes[idx_t])
+                if any(math.isnan(float(x)) or math.isinf(float(x)) for x in (o_v, h_v, l_v, c_v)):
+                    continue
+                v_raw = vols[idx_t] if idx_t < len(vols) and vols[idx_t] is not None else 0
+                v_int = int(float(v_raw))
+
+                dt = datetime.fromtimestamp(int(ts), tz=IST)
+                time_val: Any = dt.strftime("%Y-%m-%d") if is_daily else int(dt.timestamp())
+                if time_val in seen_times:
+                    continue
+                seen_times.add(time_val)
+                candles.append(
+                    {
+                        "time": time_val,
+                        "open": round(float(o_v), 2),
+                        "high": round(float(h_v), 2),
+                        "low": round(float(l_v), 2),
+                        "close": round(c_v, 2),
+                        "volume": v_int,
+                        "oi": 0,
+                    }
+                )
+            if candles:
+                return candles
+        except Exception as exc:
+            print(f"[DIRECT_YAHOO_ERR] url={url} err={repr(exc)}")
+            continue
+    return []
+
+
+async def _fetch_nse_spot_price(symbol: str) -> Optional[float]:
+    sym = str(symbol or "").strip().upper()
+    client = await get_http_client()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.nseindia.com/",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        await client.get("https://www.nseindia.com/", headers=headers, timeout=8.0)
+        if sym in ("NIFTY", "NIFTY50", "NIFTY 50", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
+            idx_name = "NIFTY 50" if sym in ("NIFTY", "NIFTY50", "NIFTY 50") else (
+                "NIFTY BANK" if sym == "BANKNIFTY" else (
+                    "NIFTY FIN SERVICE" if sym == "FINNIFTY" else "NIFTY MID SELECT"
+                )
+            )
+            resp = await client.get(
+                "https://www.nseindia.com/api/equity-stockIndices",
+                params={"index": idx_name},
+                headers=headers,
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                for item in payload.get("data") or []:
+                    if str(item.get("index") or "").upper() == idx_name or str(item.get("symbol") or "").upper() == idx_name:
+                        last_p = item.get("last")
+                        if last_p is not None:
+                            val = float(last_p)
+                            if val > 0:
+                                return val
+        else:
+            resp = await client.get(
+                "https://www.nseindia.com/api/quote-equity",
+                params={"symbol": sym},
+                headers=headers,
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                last_p = ((payload.get("priceInfo") or {}).get("lastPrice"))
+                if last_p is not None:
+                    val = float(last_p)
+                    if val > 0:
+                        return val
+    except Exception as exc:
+        print(f"[NSE_SPOT_ERR] symbol={sym} err={repr(exc)}")
+    return None
+
+
+async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
+    sym = str(meta.get("symbol") or "NIFTY").strip().upper()
+    default_spot = (
+        25670.0
+        if sym in ("NIFTY", "NIFTY50", "NIFTY 50")
+        else (52500.0 if sym == "BANKNIFTY" else 1200.0)
+    )
+    try:
+        bars = await _fetch_yfinance_candles(meta, "15m")
+        if not bars:
+            bars = await _fetch_yfinance_candles(meta, "1D")
+        if bars:
+            return float(bars[-1]["close"])
+    except Exception:
+        pass
+
+    nse_val = await _fetch_nse_spot_price(sym)
+    if nse_val is not None and nse_val > 0:
+        return nse_val
+
+    return default_spot
+
+
 async def _build_free_option_chain_fallback(
     symbol: str, expiry: Optional[str] = None, auth_fallback: bool = True
 ) -> Dict[str, Any]:
@@ -1103,19 +1274,7 @@ async def _build_free_option_chain_fallback(
     expiries = _get_default_expiries(now_ist)
     chosen_expiry = expiry if (expiry and expiry in expiries) else expiries[0]
 
-    spot_price = (
-        24500.0
-        if meta["symbol"] == "NIFTY"
-        else (52500.0 if meta["symbol"] == "BANKNIFTY" else 1200.0)
-    )
-    try:
-        bars = await _fetch_yfinance_candles(meta, "15m")
-        if not bars:
-            bars = await _fetch_yfinance_candles(meta, "1D")
-        if bars:
-            spot_price = float(bars[-1]["close"])
-    except Exception:
-        pass
+    spot_price = await _resolve_free_spot_price(meta)
 
     step = float(meta.get("strike_step") or 50)
     if step <= 0:
@@ -2060,9 +2219,11 @@ async def _fetch_yfinance_candles(
     inflight_fut: asyncio.Future = loop.create_future()
     _FREE_CANDLE_INFLIGHT[cache_key] = inflight_fut
     try:
-        yf_sem = _get_yfinance_semaphore()
-        async with yf_sem:
-            candles = await asyncio.to_thread(_fetch_yfinance_candles_sync, yf_sym, norm_iv)
+        candles = await _fetch_direct_yahoo_candles(yf_symbol, norm_iv)
+        if not candles:
+            yf_sem = _get_yfinance_semaphore()
+            async with yf_sem:
+                candles = await asyncio.to_thread(_fetch_yfinance_candles_sync, yf_symbol, norm_iv)
         if candles:
             now_ts = time.monotonic()
             copied = [dict(bar) for bar in candles]
