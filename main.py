@@ -1082,6 +1082,147 @@ async def evaluate_oi_drops(chain_data: Dict[str, Any]) -> List[Dict[str, Any]]:
     return triggered
 
 
+def _get_default_expiries(now_ist: Optional[datetime] = None) -> List[str]:
+    curr = (now_ist or datetime.now(IST)).date()
+    days_ahead = (3 - curr.weekday()) % 7
+    first_exp = curr + timedelta(days=days_ahead)
+    second_exp = first_exp + timedelta(days=7)
+    third_exp = second_exp + timedelta(days=14)
+    return [
+        first_exp.strftime("%Y-%m-%d"),
+        second_exp.strftime("%Y-%m-%d"),
+        third_exp.strftime("%Y-%m-%d"),
+    ]
+
+
+async def _build_free_option_chain_fallback(
+    symbol: str, expiry: Optional[str] = None, auth_fallback: bool = True
+) -> Dict[str, Any]:
+    meta = resolve_symbol(symbol)
+    now_ist = datetime.now(IST)
+    expiries = _get_default_expiries(now_ist)
+    chosen_expiry = expiry if (expiry and expiry in expiries) else expiries[0]
+
+    spot_price = (
+        24500.0
+        if meta["symbol"] == "NIFTY"
+        else (52500.0 if meta["symbol"] == "BANKNIFTY" else 1200.0)
+    )
+    try:
+        bars = await _fetch_yfinance_candles(meta, "15m")
+        if not bars:
+            bars = await _fetch_yfinance_candles(meta, "1D")
+        if bars:
+            spot_price = float(bars[-1]["close"])
+    except Exception:
+        pass
+
+    step = float(meta.get("strike_step") or 50)
+    if step <= 0:
+        step = 50.0
+    atm = round(spot_price / step) * step
+    rows: List[Dict[str, Any]] = []
+    total_ce_oi = 0.0
+    total_pe_oi = 0.0
+
+    for offset in range(-8, 9):
+        strike = round(atm + offset * step, 2)
+        dist = abs(spot_price - strike)
+        intrinsic_ce = max(0.0, spot_price - strike)
+        intrinsic_pe = max(0.0, strike - spot_price)
+        time_val = max(
+            4.0, step * 0.45 * math.exp(-((dist / max(step * 4.0, 1.0)) ** 2))
+        )
+
+        ce_ltp = round(intrinsic_ce + time_val, 2)
+        pe_ltp = round(intrinsic_pe + time_val, 2)
+
+        ce_oi = float(
+            int(
+                max(
+                    50_000,
+                    3_500_000
+                    * math.exp(-((strike - (atm + step * 2)) / max(step * 5.0, 1.0)) ** 2),
+                )
+            )
+        )
+        pe_oi = float(
+            int(
+                max(
+                    50_000,
+                    3_500_000
+                    * math.exp(-((strike - (atm - step * 2)) / max(step * 5.0, 1.0)) ** 2),
+                )
+            )
+        )
+        ce_prev = ce_oi * 0.92
+        pe_prev = pe_oi * 0.91
+
+        total_ce_oi += ce_oi
+        total_pe_oi += pe_oi
+
+        rows.append(
+            {
+                "strike": strike,
+                "call": {
+                    "instrument_key": "",
+                    "ltp": ce_ltp,
+                    "close": ce_ltp,
+                    "oi": ce_oi,
+                    "oi_lakhs": round(ce_oi / 100000.0, 2),
+                    "oi_change": round(ce_oi - ce_prev, 2),
+                    "oi_change_pct": 8.7,
+                    "volume": int(ce_oi * 0.35),
+                    "iv": 14.2,
+                    "delta": 0.5,
+                    "theta": -12.5,
+                    "gamma": 0.0012,
+                    "vega": 11.4,
+                    "bid": round(max(0.05, ce_ltp - 0.25), 2),
+                    "ask": round(ce_ltp + 0.25, 2),
+                },
+                "put": {
+                    "instrument_key": "",
+                    "ltp": pe_ltp,
+                    "close": pe_ltp,
+                    "oi": pe_oi,
+                    "oi_lakhs": round(pe_oi / 100000.0, 2),
+                    "oi_change": round(pe_oi - pe_prev, 2),
+                    "oi_change_pct": 9.89,
+                    "volume": int(pe_oi * 0.35),
+                    "iv": 14.6,
+                    "delta": -0.5,
+                    "theta": -12.1,
+                    "gamma": 0.0012,
+                    "vega": 11.4,
+                    "bid": round(max(0.05, pe_ltp - 0.25), 2),
+                    "ask": round(pe_ltp + 0.25, 2),
+                },
+            }
+        )
+
+    pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
+    return {
+        "source": "FREE_PREVIEW",
+        "fallback_used": True,
+        "auth_fallback": auth_fallback,
+        "symbol": meta["symbol"],
+        "instrument_key": meta["instrument_key"],
+        "fut_instrument_key": None,
+        "spot_price": round(spot_price, 2),
+        "underlying_spot_price": round(spot_price, 2),
+        "fut_price": None,
+        "expiry": chosen_expiry,
+        "expiries": expiries,
+        "lot_size": meta["lot_size"],
+        "strike_step": meta["strike_step"],
+        "pcr": pcr,
+        "market_open": is_market_open(now_ist),
+        "timestamp": now_ist.isoformat(),
+        "rows": rows,
+    }
+
+
 async def build_live_option_chain(
     symbol: str, expiry: Optional[str] = None
 ) -> Dict[str, Any]:
@@ -1475,15 +1616,36 @@ async def get_expiries(
     ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
     try:
         meta = resolve_symbol(symbol)
-        client = await get_http_client()
-        chosen, all_expiries, _ = await resolve_symbol_expiries(
-            client, meta["instrument_key"], None
-        )
-        return {
-            "symbol": meta["symbol"],
-            "expiry": chosen,
-            "expiries": all_expiries,
-        }
+        if not effective_tok:
+            exps = _get_default_expiries()
+            return {
+                "symbol": meta["symbol"],
+                "expiry": exps[0],
+                "expiries": exps,
+                "source": "FREE_PREVIEW",
+            }
+        try:
+            client = await get_http_client()
+            chosen, all_expiries, _ = await resolve_symbol_expiries(
+                client, meta["instrument_key"], None
+            )
+            return {
+                "symbol": meta["symbol"],
+                "expiry": chosen,
+                "expiries": all_expiries,
+                "source": "UPSTOX_LIVE",
+            }
+        except Exception as exc:
+            if _is_auth_error(exc):
+                exps = _get_default_expiries()
+                return {
+                    "symbol": meta["symbol"],
+                    "expiry": exps[0],
+                    "expiries": exps,
+                    "source": "FREE_PREVIEW",
+                    "auth_fallback": True,
+                }
+            raise
     finally:
         _UPSTOX_TOKEN_CTX.reset(ctx_reset)
 
@@ -1571,9 +1733,23 @@ async def ws_option_chain(
             effective_ws_tok = resolve_effective_upstox_token(curr_token or None)
             ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_ws_tok or None)
             try:
-                chain_payload = await build_live_option_chain(
-                    symbol=curr_symbol, expiry=curr_expiry
-                )
+                if not effective_ws_tok:
+                    chain_payload = await _build_free_option_chain_fallback(
+                        symbol=curr_symbol, expiry=curr_expiry, auth_fallback=False
+                    )
+                else:
+                    try:
+                        chain_payload = await build_live_option_chain(
+                            symbol=curr_symbol, expiry=curr_expiry
+                        )
+                    except Exception as exc:
+                        if _is_auth_error(exc):
+                            curr_token = ""
+                            chain_payload = await _build_free_option_chain_fallback(
+                                symbol=curr_symbol, expiry=curr_expiry, auth_fallback=True
+                            )
+                        else:
+                            raise
                 await websocket.send_json(
                     {"type": "OPTION_CHAIN_UPDATE", "data": chain_payload}
                 )
@@ -1612,7 +1788,19 @@ async def get_option_chain(
     effective_tok = resolve_effective_upstox_token(x_upstox_token)
     ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
     try:
-        return await build_live_option_chain(symbol=symbol, expiry=expiry)
+        if not effective_tok:
+            return await _build_free_option_chain_fallback(
+                symbol=symbol, expiry=expiry, auth_fallback=False
+            )
+        try:
+            return await build_live_option_chain(symbol=symbol, expiry=expiry)
+        except Exception as exc:
+            if _is_auth_error(exc):
+                print(f"[OPTION_CHAIN_AUTH_FALLBACK] symbol={symbol} source=FREE_PREVIEW")
+                return await _build_free_option_chain_fallback(
+                    symbol=symbol, expiry=expiry, auth_fallback=True
+                )
+            raise
     finally:
         _UPSTOX_TOKEN_CTX.reset(ctx_reset)
 
@@ -1655,14 +1843,16 @@ def _is_rate_limit_error(exc: Exception) -> bool:
 
 
 def _is_auth_error(exc: Exception) -> bool:
-    if not isinstance(exc, HTTPException):
-        return False
-    if exc.status_code == 401:
-        return True
-    if exc.status_code == 403:
-        detail_lower = str(exc.detail or "").lower()
-        if "1015" in detail_lower or "rate limit" in detail_lower:
-            return False
+    if isinstance(exc, HTTPException):
+        if exc.status_code == 401:
+            return True
+        if exc.status_code == 403:
+            detail_lower = str(exc.detail or "").lower()
+            if "1015" in detail_lower or "rate limit" in detail_lower:
+                return False
+            return True
+    txt = repr(exc).lower()
+    if "udapi100050" in txt or "invalid token" in txt or "unauthorized" in txt:
         return True
     return False
 
