@@ -32,6 +32,12 @@ load_dotenv()
 IST = ZoneInfo("Asia/Kolkata")
 MARKET_OPEN_TIME = dt_time(9, 15)
 MARKET_CLOSE_TIME = dt_time(15, 30)
+BHAVCOPY_WINDOW_START = dt_time(19, 0)
+BHAVCOPY_WINDOW_END = dt_time(9, 15)
+
+_BHAVCOPY_SPOT_CACHE: Dict[str, Tuple[float, str, float]] = {}
+_LAST_FREE_SPOT_CACHE: Dict[str, Tuple[float, str, float]] = {}
+
 
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 UPSTOX_BASE_URL = "https://api.upstox.com/v2"
@@ -1275,8 +1281,86 @@ async def _fetch_nse_spot_price(symbol: str) -> Optional[float]:
     return None
 
 
-async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
+def is_bhavcopy_window(now_ist: Optional[datetime] = None) -> bool:
+    current = now_ist or datetime.now(IST)
+    curr_t = current.time()
+    # 19:00 IST (7:00 PM) through 09:15 IST (9:15 AM) next morning
+    return curr_t >= BHAVCOPY_WINDOW_START or curr_t <= BHAVCOPY_WINDOW_END
+
+
+def _bhavcopy_candidate_dates(now_ist: datetime) -> List[datetime]:
+    # If before 19:00 IST, latest published bhavcopy is from previous day(s)
+    base = now_ist if now_ist.time() >= BHAVCOPY_WINDOW_START else (now_ist - timedelta(days=1))
+    dates: List[datetime] = []
+    for offset in range(0, 6):
+        d = base - timedelta(days=offset)
+        if d.weekday() < 5:
+            dates.append(d)
+    return dates
+
+
+async def _fetch_bhavcopy_spot_price(sym: str, now_ist: Optional[datetime] = None) -> Optional[float]:
+    current = now_ist or datetime.now(IST)
+    cache_key = sym.upper()
+    cached = _BHAVCOPY_SPOT_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[2]) < 1800:
+        return cached[0]
+
+    client = await get_http_client()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+        "Referer": "https://www.nseindia.com/",
+    }
+
+    # Try latest trading dates (NSE CM Bhavcopy / index close endpoints)
+    for d in _bhavcopy_candidate_dates(current):
+        ymd = d.strftime("%Y%m%d")
+        dmy_upper = d.strftime("%d%b%Y").upper()
+        nse_cm_urls = [
+            f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{ymd}_F_0000.csv.zip",
+            f"https://archives.nseindia.com/content/historical/EQUITIES/{d.strftime('%Y')}/{d.strftime('%b').upper()}/cm{dmy_upper}bhav.csv.zip",
+        ]
+        for url in nse_cm_urls:
+            try:
+                resp = await client.get(url, headers=headers, timeout=10.0)
+                if resp.status_code != 200 or not resp.content:
+                    continue
+                import zipfile
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+                    if not csv_names:
+                        continue
+                    raw_text = zf.read(csv_names[0]).decode("utf-8", errors="ignore")
+                    reader = csv.DictReader(io.StringIO(raw_text))
+                    for row in reader:
+                        norm = {str(k).strip().upper(): str(v).strip() for k, v in row.items() if k}
+                        tkr = norm.get("TCKRSYMB") or norm.get("SYMBOL") or ""
+                        mkt_seg = norm.get("SCTYSRS") or norm.get("SERIES") or ""
+                        if tkr.upper() == cache_key and mkt_seg.upper() in ("EQ", "BE", "BZ", ""):
+                            for close_col in ("CLSPRIC", "CLOSE", "PREVCLSG"):
+                                raw_p = norm.get(close_col)
+                                if raw_p:
+                                    val = float(raw_p.replace(",", ""))
+                                    if val > 0:
+                                        _BHAVCOPY_SPOT_CACHE[cache_key] = (val, d.strftime("%Y-%m-%d"), time.monotonic())
+                                        return val
+            except Exception:
+                continue
+
+    if cached:
+        return cached[0]
+    return None
+
+
+async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, str]:
+    now_ist = datetime.now(IST)
     sym = str(meta.get("symbol") or "NIFTY").strip().upper()
+    cache_key = sym
+
     if sym in ("NIFTY", "NIFTY50", "NIFTY 50"):
         default_spot = 25670.0
     elif sym == "BANKNIFTY":
@@ -1286,22 +1370,57 @@ async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
     else:
         default_spot = 1200.0
 
-    try:
-        bars = await _fetch_yfinance_candles(meta, "15m")
-        if not bars:
+    # 1) 7:00 PM to 9:15 AM IST: prioritize Bhavcopy (EOD/closing data), then Yahoo/NSE/BSE/cache
+    if is_bhavcopy_window(now_ist):
+        bhav_val = await _fetch_bhavcopy_spot_price(sym, now_ist)
+        if bhav_val is not None and bhav_val > 0:
+            _LAST_FREE_SPOT_CACHE[cache_key] = (bhav_val, "BHAVCOPY_EOD", time.monotonic())
+            return bhav_val, "BHAVCOPY_EOD"
+
+        try:
             bars = await _fetch_yfinance_candles(meta, "1D")
-        if bars:
-            val = float(bars[-1]["close"])
-            if val > 0:
-                return val
-    except Exception:
-        pass
+            if bars:
+                val = float(bars[-1]["close"])
+                if val > 0:
+                    _LAST_FREE_SPOT_CACHE[cache_key] = (val, "YAHOO_EOD", time.monotonic())
+                    return val, "YAHOO_EOD"
+        except Exception:
+            pass
 
-    spot_val = await _fetch_nse_spot_price(sym)
-    if spot_val is not None and spot_val > 0:
-        return spot_val
+        spot_val = await _fetch_nse_spot_price(sym)
+        if spot_val is not None and spot_val > 0:
+            _LAST_FREE_SPOT_CACHE[cache_key] = (spot_val, "NSE_BSE_FALLBACK", time.monotonic())
+            return spot_val, "NSE_BSE_FALLBACK"
 
-    return default_spot
+    # 2) Market hours (9:15 AM - 3:30 PM IST) and rest of day: NSE/BSE & Yahoo
+    else:
+        spot_val = await _fetch_nse_spot_price(sym)
+        if spot_val is not None and spot_val > 0:
+            _LAST_FREE_SPOT_CACHE[cache_key] = (spot_val, "NSE_BSE_FEED", time.monotonic())
+            return spot_val, "NSE_BSE_FEED"
+
+        try:
+            bars = await _fetch_yfinance_candles(meta, "15m")
+            if not bars:
+                bars = await _fetch_yfinance_candles(meta, "1D")
+            if bars:
+                val = float(bars[-1]["close"])
+                if val > 0:
+                    _LAST_FREE_SPOT_CACHE[cache_key] = (val, "YAHOO_FEED", time.monotonic())
+                    return val, "YAHOO_FEED"
+        except Exception:
+            pass
+
+    cached = _LAST_FREE_SPOT_CACHE.get(cache_key)
+    if cached and cached[0] > 0:
+        return cached[0], f"{cached[1]}_CACHED"
+
+    return default_spot, "STATIC_DEFAULT"
+
+
+async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
+    spot_val, _ = await _resolve_free_spot_with_source(meta)
+    return spot_val
 
 
 async def _build_free_option_chain_fallback(
@@ -1312,7 +1431,7 @@ async def _build_free_option_chain_fallback(
     expiries = _get_default_expiries(now_ist)
     chosen_expiry = expiry if (expiry and expiry in expiries) else expiries[0]
 
-    spot_price = await _resolve_free_spot_price(meta)
+    spot_price, free_spot_source = await _resolve_free_spot_with_source(meta)
 
     step = float(meta.get("strike_step") or 50)
     if step <= 0:
@@ -1400,8 +1519,8 @@ async def _build_free_option_chain_fallback(
 
     pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
     return {
-        "source": "YAHOO_NSE_DELAYED",
-        "spot_source": "YAHOO_NSE_DELAYED",
+        "source": free_spot_source,
+        "spot_source": free_spot_source,
         "feed_status": "GREEN_DELAYED",
         "delayed_feed": True,
         "oi_estimated": True,
