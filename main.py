@@ -36,6 +36,9 @@ BHAVCOPY_WINDOW_START = dt_time(19, 0)
 BHAVCOPY_WINDOW_END = dt_time(9, 15)
 
 _BHAVCOPY_SPOT_CACHE: Dict[str, Tuple[float, str, float]] = {}
+_BHAVCOPY_OHLC_CACHE: Dict[str, Tuple[Dict[str, Any], float]] = {}
+_BHAVCOPY_DOWNLOADED_DATES: Dict[str, float] = {}
+_BHAVCOPY_FETCH_LOCK = asyncio.Lock()
 _LAST_FREE_SPOT_CACHE: Dict[str, Tuple[float, str, float]] = {}
 
 
@@ -1281,6 +1284,26 @@ async def _fetch_nse_spot_price(symbol: str) -> Optional[float]:
     return None
 
 
+_BHAVCOPY_INDEX_ALIASES: Dict[str, str] = {
+    "NIFTY 50": "NIFTY",
+    "NIFTY50": "NIFTY",
+    "NIFTY": "NIFTY",
+    "NIFTY BANK": "BANKNIFTY",
+    "NIFTYBANK": "BANKNIFTY",
+    "BANKNIFTY": "BANKNIFTY",
+    "NIFTY FIN SERVICE": "FINNIFTY",
+    "NIFTY FINANCIAL SERVICES": "FINNIFTY",
+    "FINNIFTY": "FINNIFTY",
+    "NIFTY MID SELECT": "MIDCPNIFTY",
+    "NIFTY MIDCAP SELECT": "MIDCPNIFTY",
+    "MIDCPNIFTY": "MIDCPNIFTY",
+    "NIFTY NEXT 50": "NIFTYNXT50",
+    "NIFTYNXT50": "NIFTYNXT50",
+    "BSE SENSEX": "SENSEX",
+    "SENSEX": "SENSEX",
+}
+
+
 def is_bhavcopy_window(now_ist: Optional[datetime] = None) -> bool:
     current = now_ist or datetime.now(IST)
     curr_t = current.time()
@@ -1289,8 +1312,8 @@ def is_bhavcopy_window(now_ist: Optional[datetime] = None) -> bool:
 
 
 def _bhavcopy_candidate_dates(now_ist: datetime) -> List[datetime]:
-    # If before 19:00 IST, latest published bhavcopy is from previous day(s)
-    base = now_ist if now_ist.time() >= BHAVCOPY_WINDOW_START else (now_ist - timedelta(days=1))
+    # After 15:45 IST, today's EOD data is usually available on Yahoo/BSE and after 19:00 on NSE Bhavcopy
+    base = now_ist if now_ist.time() >= dt_time(15, 45) else (now_ist - timedelta(days=1))
     dates: List[datetime] = []
     for offset in range(0, 6):
         d = base - timedelta(days=offset)
@@ -1299,37 +1322,109 @@ def _bhavcopy_candidate_dates(now_ist: datetime) -> List[datetime]:
     return dates
 
 
-async def _fetch_bhavcopy_spot_price(sym: str, now_ist: Optional[datetime] = None) -> Optional[float]:
-    current = now_ist or datetime.now(IST)
-    cache_key = sym.upper()
-    cached = _BHAVCOPY_SPOT_CACHE.get(cache_key)
-    if cached and (time.monotonic() - cached[2]) < 1800:
-        return cached[0]
-
-    client = await get_http_client()
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        ),
-        "Accept": "*/*",
-        "Referer": "https://www.nseindia.com/",
+def _store_bhavcopy_bar(
+    sym: str,
+    date_str: str,
+    o_val: float,
+    h_val: float,
+    l_val: float,
+    c_val: float,
+    vol_val: int = 0,
+    source_tag: str = "BHAVCOPY_EOD",
+) -> None:
+    if c_val <= 0:
+        return
+    key = sym.upper().strip()
+    now_mono = time.monotonic()
+    o_clean = round(o_val if o_val > 0 else c_val, 2)
+    h_clean = round(max(h_val, o_clean, c_val) if h_val > 0 else max(o_clean, c_val), 2)
+    l_clean = round(min(l_val, o_clean, c_val) if l_val > 0 else min(o_clean, c_val), 2)
+    c_clean = round(c_val, 2)
+    bar = {
+        "time": date_str,
+        "open": o_clean,
+        "high": h_clean,
+        "low": l_clean,
+        "close": c_clean,
+        "volume": max(0, int(vol_val)),
+        "oi": 0,
+        "source": source_tag,
     }
+    _BHAVCOPY_SPOT_CACHE[key] = (c_clean, date_str, now_mono)
+    _BHAVCOPY_OHLC_CACHE[key] = (bar, now_mono)
 
-    # Try latest trading dates (NSE CM Bhavcopy / index close endpoints)
-    for d in _bhavcopy_candidate_dates(current):
+
+def _parse_float_safe(raw_val: Any) -> float:
+    if raw_val is None:
+        return 0.0
+    s = str(raw_val).replace(",", "").strip()
+    if not s or s in ("-", "NA", "N/A", "null", "None"):
+        return 0.0
+    try:
+        v = float(s)
+        return 0.0 if (math.isnan(v) or math.isinf(v)) else v
+    except Exception:
+        return 0.0
+
+
+async def _bulk_load_nse_index_bhavcopy(
+    client: httpx.AsyncClient, headers: Dict[str, str], candidate_dates: List[datetime]
+) -> bool:
+    loaded_any = False
+    for d in candidate_dates:
+        ddmmyyyy = d.strftime("%d%m%Y")
+        date_iso = d.strftime("%Y-%m-%d")
+        urls = [
+            f"https://nsearchives.nseindia.com/content/indices/ind_close_all_{ddmmyyyy}.csv",
+            f"https://archives.nseindia.com/content/indices/ind_close_all_{ddmmyyyy}.csv",
+        ]
+        for url in urls:
+            try:
+                resp = await client.get(url, headers=headers, timeout=10.0)
+                if resp.status_code != 200 or not resp.text or "<html" in resp.text[:200].lower():
+                    continue
+                reader = csv.DictReader(io.StringIO(resp.text))
+                for row in reader:
+                    norm = {str(k).strip().upper(): str(v).strip() for k, v in row.items() if k}
+                    idx_raw = (norm.get("INDEX NAME") or norm.get("INDEX") or "").upper()
+                    mapped_sym = _BHAVCOPY_INDEX_ALIASES.get(idx_raw)
+                    if not mapped_sym:
+                        continue
+                    c_v = _parse_float_safe(norm.get("CLOSING INDEX VALUE") or norm.get("CLOSE"))
+                    if c_v <= 0:
+                        continue
+                    o_v = _parse_float_safe(norm.get("OPEN INDEX VALUE") or norm.get("OPEN"))
+                    h_v = _parse_float_safe(norm.get("HIGH INDEX VALUE") or norm.get("HIGH"))
+                    l_v = _parse_float_safe(norm.get("LOW INDEX VALUE") or norm.get("LOW"))
+                    vol_v = int(_parse_float_safe(norm.get("VOLUME") or norm.get("TOTTRDQTY")))
+                    _store_bhavcopy_bar(mapped_sym, date_iso, o_v, h_v, l_v, c_v, vol_v, "NSE_INDEX_BHAVCOPY")
+                    loaded_any = True
+                if loaded_any:
+                    return True
+            except Exception:
+                continue
+    return loaded_any
+
+
+async def _bulk_load_nse_cm_bhavcopy(
+    client: httpx.AsyncClient, headers: Dict[str, str], candidate_dates: List[datetime]
+) -> bool:
+    import zipfile
+
+    loaded_any = False
+    for d in candidate_dates:
         ymd = d.strftime("%Y%m%d")
         dmy_upper = d.strftime("%d%b%Y").upper()
+        date_iso = d.strftime("%Y-%m-%d")
         nse_cm_urls = [
             f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{ymd}_F_0000.csv.zip",
             f"https://archives.nseindia.com/content/historical/EQUITIES/{d.strftime('%Y')}/{d.strftime('%b').upper()}/cm{dmy_upper}bhav.csv.zip",
         ]
         for url in nse_cm_urls:
             try:
-                resp = await client.get(url, headers=headers, timeout=10.0)
-                if resp.status_code != 200 or not resp.content:
+                resp = await client.get(url, headers=headers, timeout=12.0)
+                if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
                     continue
-                import zipfile
                 with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
                     csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
                     if not csv_names:
@@ -1338,21 +1433,162 @@ async def _fetch_bhavcopy_spot_price(sym: str, now_ist: Optional[datetime] = Non
                     reader = csv.DictReader(io.StringIO(raw_text))
                     for row in reader:
                         norm = {str(k).strip().upper(): str(v).strip() for k, v in row.items() if k}
-                        tkr = norm.get("TCKRSYMB") or norm.get("SYMBOL") or ""
-                        mkt_seg = norm.get("SCTYSRS") or norm.get("SERIES") or ""
-                        if tkr.upper() == cache_key and mkt_seg.upper() in ("EQ", "BE", "BZ", ""):
-                            for close_col in ("CLSPRIC", "CLOSE", "PREVCLSG"):
-                                raw_p = norm.get(close_col)
-                                if raw_p:
-                                    val = float(raw_p.replace(",", ""))
-                                    if val > 0:
-                                        _BHAVCOPY_SPOT_CACHE[cache_key] = (val, d.strftime("%Y-%m-%d"), time.monotonic())
-                                        return val
+                        tkr = (norm.get("TCKRSYMB") or norm.get("SYMBOL") or "").upper()
+                        mkt_seg = (norm.get("SCTYSRS") or norm.get("SERIES") or "").upper()
+                        if not tkr or mkt_seg not in ("EQ", "BE", "BZ", ""):
+                            continue
+                        c_v = _parse_float_safe(norm.get("CLSPRIC") or norm.get("CLOSE") or norm.get("PREVCLSG"))
+                        if c_v <= 0:
+                            continue
+                        o_v = _parse_float_safe(norm.get("OPNPRIC") or norm.get("OPEN"))
+                        h_v = _parse_float_safe(norm.get("HGHPRIC") or norm.get("HIGH"))
+                        l_v = _parse_float_safe(norm.get("LWPRIC") or norm.get("LOW"))
+                        vol_v = int(_parse_float_safe(norm.get("TTLTRADGVOL") or norm.get("TOTTRDQTY")))
+                        _store_bhavcopy_bar(tkr, date_iso, o_v, h_v, l_v, c_v, vol_v, "NSE_CM_BHAVCOPY")
+                        loaded_any = True
+                if loaded_any:
+                    return True
             except Exception:
                 continue
+    return loaded_any
 
-    if cached:
-        return cached[0]
+
+async def _bulk_load_bse_bhavcopy(
+    client: httpx.AsyncClient, candidate_dates: List[datetime]
+) -> bool:
+    import zipfile
+
+    bse_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+        "Referer": "https://www.bseindia.com/markets/MarketInfo/BhavCopy.aspx",
+    }
+    loaded_any = False
+    for d in candidate_dates:
+        ymd = d.strftime("%Y%m%d")
+        ddmmyy = d.strftime("%d%m%y")
+        date_iso = d.strftime("%Y-%m-%d")
+        bse_urls = [
+            f"https://www.bseindia.com/download/BhavCopy/Equity/BhavCopy_BSE_CM_0_0_0_{ymd}_F_0000.CSV",
+            f"https://www.bseindia.com/download/BhavCopy/Equity/EQ_ISINCODE_{ddmmyy}.zip",
+        ]
+        for url in bse_urls:
+            try:
+                resp = await client.get(url, headers=bse_headers, timeout=12.0)
+                if resp.status_code != 200 or not resp.content:
+                    continue
+                if url.lower().endswith(".zip"):
+                    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                        csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+                        if not csv_names:
+                            continue
+                        raw_text = zf.read(csv_names[0]).decode("utf-8", errors="ignore")
+                else:
+                    raw_text = resp.text
+                if "<html" in raw_text[:200].lower():
+                    continue
+                reader = csv.DictReader(io.StringIO(raw_text))
+                for row in reader:
+                    norm = {str(k).strip().upper(): str(v).strip() for k, v in row.items() if k}
+                    tkr = (norm.get("TCKRSYMB") or norm.get("SC_NAME") or "").upper().rstrip(".")
+                    if not tkr or tkr not in SYMBOL_MAP:
+                        continue
+                    c_v = _parse_float_safe(norm.get("CLSPRIC") or norm.get("CLOSE"))
+                    if c_v <= 0:
+                        continue
+                    o_v = _parse_float_safe(norm.get("OPNPRIC") or norm.get("OPEN"))
+                    h_v = _parse_float_safe(norm.get("HGHPRIC") or norm.get("HIGH"))
+                    l_v = _parse_float_safe(norm.get("LWPRIC") or norm.get("LOW"))
+                    vol_v = int(_parse_float_safe(norm.get("TTLTRADGVOL") or norm.get("NO_OF_SHRS")))
+                    if tkr not in _BHAVCOPY_OHLC_CACHE:
+                        _store_bhavcopy_bar(tkr, date_iso, o_v, h_v, l_v, c_v, vol_v, "BSE_BHAVCOPY")
+                    loaded_any = True
+                if loaded_any:
+                    return True
+            except Exception:
+                continue
+    return loaded_any
+
+
+async def _ensure_bhavcopy_loaded(now_ist: Optional[datetime] = None) -> None:
+    current = now_ist or datetime.now(IST)
+    day_bucket = current.strftime("%Y-%m-%d-%H")
+    last_loaded = _BHAVCOPY_DOWNLOADED_DATES.get(day_bucket)
+    if last_loaded and (time.monotonic() - last_loaded) < 1800:
+        return
+
+    async with _BHAVCOPY_FETCH_LOCK:
+        last_loaded = _BHAVCOPY_DOWNLOADED_DATES.get(day_bucket)
+        if last_loaded and (time.monotonic() - last_loaded) < 1800:
+            return
+
+        client = await get_http_client()
+        nse_headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "*/*",
+            "Referer": "https://www.nseindia.com/",
+        }
+        cand_dates = _bhavcopy_candidate_dates(current)
+        await asyncio.gather(
+            _bulk_load_nse_index_bhavcopy(client, nse_headers, cand_dates),
+            _bulk_load_nse_cm_bhavcopy(client, nse_headers, cand_dates),
+            _bulk_load_bse_bhavcopy(client, cand_dates),
+            return_exceptions=True,
+        )
+        _BHAVCOPY_DOWNLOADED_DATES[day_bucket] = time.monotonic()
+
+
+async def _fetch_bhavcopy_eod_bar(
+    meta: Dict[str, Any], now_ist: Optional[datetime] = None
+) -> Optional[Dict[str, Any]]:
+    current = now_ist or datetime.now(IST)
+    sym = str(meta.get("symbol") or "NIFTY").strip().upper()
+
+    cached_bar = _BHAVCOPY_OHLC_CACHE.get(sym)
+    if cached_bar and (time.monotonic() - cached_bar[1]) < 1800:
+        return dict(cached_bar[0])
+
+    await _ensure_bhavcopy_loaded(current)
+    cached_bar = _BHAVCOPY_OHLC_CACHE.get(sym)
+    if cached_bar:
+        return dict(cached_bar[0])
+
+    # Cloud-safe EOD fallback: Yahoo Finance latest daily bar (works for NIFTY, BANKNIFTY, SENSEX, and all NSE F&O stocks)
+    try:
+        yf_sym = _to_yfinance_symbol(sym)
+        bars = await _fetch_direct_yahoo_candles(yf_sym, "1D")
+        if bars:
+            last_bar = bars[-1]
+            _store_bhavcopy_bar(
+                sym,
+                str(last_bar["time"])[:10],
+                float(last_bar["open"]),
+                float(last_bar["high"]),
+                float(last_bar["low"]),
+                float(last_bar["close"]),
+                int(last_bar.get("volume") or 0),
+                "YAHOO_EOD_BHAVCOPY",
+            )
+            stored = _BHAVCOPY_OHLC_CACHE.get(sym)
+            if stored:
+                return dict(stored[0])
+    except Exception:
+        pass
+
+    return None
+
+
+async def _fetch_bhavcopy_spot_price(sym: str, now_ist: Optional[datetime] = None) -> Optional[float]:
+    meta = resolve_symbol(sym)
+    bar = await _fetch_bhavcopy_eod_bar(meta, now_ist)
+    if bar and float(bar.get("close") or 0) > 0:
+        return float(bar["close"])
     return None
 
 
@@ -2389,6 +2625,28 @@ async def _fetch_yfinance_candles(
             yf_sem = _get_yfinance_semaphore()
             async with yf_sem:
                 candles = await asyncio.to_thread(_fetch_yfinance_candles_sync, yf_symbol, norm_iv)
+        if norm_iv == "1D":
+            try:
+                eod_bar = await _fetch_bhavcopy_eod_bar(meta)
+                if eod_bar and float(eod_bar.get("close") or 0) > 0:
+                    clean_eod = {
+                        "time": str(eod_bar["time"])[:10],
+                        "open": float(eod_bar["open"]),
+                        "high": float(eod_bar["high"]),
+                        "low": float(eod_bar["low"]),
+                        "close": float(eod_bar["close"]),
+                        "volume": int(eod_bar.get("volume") or 0),
+                        "oi": 0,
+                    }
+                    if not candles:
+                        candles = [clean_eod]
+                    elif str(candles[-1]["time"])[:10] == clean_eod["time"]:
+                        candles[-1] = clean_eod
+                    elif str(candles[-1]["time"])[:10] < clean_eod["time"]:
+                        candles.append(clean_eod)
+            except Exception:
+                pass
+
         if candles:
             now_ts = time.monotonic()
             copied = [dict(bar) for bar in candles]
@@ -3080,7 +3338,7 @@ async def get_live_candles(
                         break
 
             free_payload = {
-                "source": "YAHOO_NSE_DELAYED" if free_candles else "FREE_PREVIEW",
+                "source": ("BHAVCOPY_EOD" if is_bhavcopy_window() else "YAHOO_NSE_DELAYED") if free_candles else "FREE_PREVIEW",
                 "feed_status": "GREEN_DELAYED" if free_candles else "FALLBACK",
                 "delayed_feed": bool(free_candles),
                 "symbol": meta["symbol"],
