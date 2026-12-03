@@ -1749,47 +1749,25 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
     return default_spot, "STATIC_DEFAULT"
 
 
-async def _fetch_upstox_prev_close(
-    client: httpx.AsyncClient, instrument_key: str
-) -> Optional[float]:
-    if not instrument_key:
-        return None
-    try:
-        q_resp = await fetch_upstox_get(
-            client,
-            "/market-quote/quotes",
-            params={"instrument_key": instrument_key},
-        )
-        q_data = q_resp.get("data") or {}
-        for _, info in q_data.items():
-            if not isinstance(info, dict):
-                continue
-            ikey = info.get("instrument_token") or info.get("instrument_key")
-            if ikey and ikey != instrument_key and len(q_data) > 1:
-                continue
-            ohlc = info.get("ohlc") or {}
-            prev_c = ohlc.get("close")
-            if prev_c is not None:
-                val = float(prev_c)
-                if val > 0:
-                    return round(val, 2)
-    except Exception:
-        pass
-    return None
-
-
-async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> float:
+    async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> float:
     ikey = str(meta.get("instrument_key") or "").strip()
 
     if resolve_effective_upstox_token() and ikey:
         try:
-            client = await get_http_client()
-            upstox_prev = await _fetch_upstox_prev_close(client, ikey)
-            if upstox_prev and upstox_prev > 0:
-                return upstox_prev
+            u_bars = await _fetch_candles_for_target(meta, "SPOT", ikey, "1D")
+            if u_bars and len(u_bars) >= 2:
+                last_c = round(float(u_bars[-1]["close"]), 2)
+                prev_c = round(float(u_bars[-2]["close"]), 2)
+                if prev_c > 0:
+                    if abs(last_c - spot_price) <= max(1.0, spot_price * 0.003):
+                        return prev_c
+                    return last_c
+            elif u_bars and len(u_bars) == 1:
+                c0 = round(float(u_bars[0]["close"]), 2)
+                if c0 > 0 and abs(c0 - spot_price) > 1e-6:
+                    return c0
         except Exception:
             pass
-
     try:
         bhav_bar = await _fetch_bhavcopy_eod_bar(meta)
         if bhav_bar and float(bhav_bar.get("close") or 0) > 0:
