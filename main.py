@@ -1766,10 +1766,7 @@ async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> 
             if c0 > 0 and abs(c0 - spot_price) > 1e-6:
                 return c0
     except Exception:
-        pass
-    hint = _STOCK_STATIC_SPOT_HINTS.get(sym)
-    if hint and hint > 0:
-        return round(float(hint), 2)
+        pass   
     return round(float(spot_price), 2)
 
 
