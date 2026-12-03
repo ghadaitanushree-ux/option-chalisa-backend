@@ -1748,8 +1748,7 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
 
     return default_spot, "STATIC_DEFAULT"
 
-
- async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> float:
+async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> float:
     ikey = str(meta.get("instrument_key") or "").strip()
 
     if resolve_effective_upstox_token() and ikey:
