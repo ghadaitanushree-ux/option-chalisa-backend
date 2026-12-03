@@ -1749,7 +1749,7 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
     return default_spot, "STATIC_DEFAULT"
 
 
-    async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> float:
+ async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> float:
     ikey = str(meta.get("instrument_key") or "").strip()
 
     if resolve_effective_upstox_token() and ikey:
@@ -1768,6 +1768,7 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
                     return c0
         except Exception:
             pass
+
     try:
         bhav_bar = await _fetch_bhavcopy_eod_bar(meta)
         if bhav_bar and float(bhav_bar.get("close") or 0) > 0:
@@ -1783,18 +1784,13 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
             last_close = round(float(bars[-1]["close"]), 2)
             prev_bar_close = round(float(bars[-2]["close"]), 2)
             if prev_bar_close > 0:
-                if abs(last_close - spot_price) <= max(0.05, spot_price * 0.002):
+                if abs(last_close - spot_price) <= max(1.0, spot_price * 0.003):
                     return prev_bar_close
                 return last_close
-        elif bars and len(bars) == 1:
-            c0 = round(float(bars[0]["close"]), 2)
-            if c0 > 0 and abs(c0 - spot_price) > 1e-6:
-                return c0
     except Exception:
         pass
 
-    return round(float(spot_price), 2)
-
+    return round(float(spot_price), 2)   
 async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
     spot_val, _ = await _resolve_free_spot_with_source(meta)
     return spot_val
