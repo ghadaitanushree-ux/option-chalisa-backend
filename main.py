@@ -1592,22 +1592,102 @@ async def _fetch_bhavcopy_spot_price(sym: str, now_ist: Optional[datetime] = Non
     return None
 
 
+_STOCK_STATIC_SPOT_HINTS: Dict[str, float] = {
+    "NIFTY": 25670.0,
+    "NIFTY50": 25670.0,
+    "NIFTY 50": 25670.0,
+    "BANKNIFTY": 52500.0,
+    "FINNIFTY": 24800.0,
+    "MIDCPNIFTY": 12800.0,
+    "NIFTYNXT50": 68500.0,
+    "SENSEX": 81500.0,
+    "BSESN": 81500.0,
+    "^BSESN": 81500.0,
+    "ITC": 305.0,
+    "RELIANCE": 1310.0,
+    "HDFCBANK": 1740.0,
+    "ICICIBANK": 1320.0,
+    "INFY": 1880.0,
+    "TCS": 4150.0,
+    "SBIN": 830.0,
+    "AXISBANK": 1160.0,
+    "KOTAKBANK": 1780.0,
+    "LT": 3620.0,
+    "BHARTIARTL": 1620.0,
+    "BAJFINANCE": 7100.0,
+    "TATAMOTORS": 790.0,
+    "TATASTEEL": 145.0,
+    "SUNPHARMA": 1810.0,
+    "MARUTI": 11400.0,
+    "M&M": 2980.0,
+    "NTPC": 365.0,
+    "POWERGRID": 325.0,
+    "ONGC": 255.0,
+    "ADANIENT": 2450.0,
+    "ADANIPORTS": 1240.0,
+    "HCLTECH": 1860.0,
+    "WIPRO": 295.0,
+    "TITAN": 3420.0,
+    "ASIANPAINT": 2480.0,
+    "ULTRACEMCO": 11300.0,
+    "JSWSTEEL": 980.0,
+    "HINDALCO": 665.0,
+    "TRENT": 6400.0,
+    "BEL": 305.0,
+    "HAL": 4350.0,
+}
+
+
+async def _fetch_google_finance_spot(sym: str) -> Optional[float]:
+    """Lightweight Google Finance quote scrape fallback when NSE/Yahoo block datacenter IPs."""
+    clean_sym = str(sym or "").strip().upper()
+    if not clean_sym:
+        return None
+    gf_map = {
+        "NIFTY": "NIFTY_50:INDEXNSE",
+        "NIFTY50": "NIFTY_50:INDEXNSE",
+        "NIFTY 50": "NIFTY_50:INDEXNSE",
+        "BANKNIFTY": "NIFTY_BANK:INDEXNSE",
+        "FINNIFTY": "NIFTY_FIN_SERVICE:INDEXNSE",
+        "MIDCPNIFTY": "NIFTY_MID_SELECT:INDEXNSE",
+        "NIFTYNXT50": "NIFTY_NEXT_50:INDEXNSE",
+        "SENSEX": "SENSEX:INDEXBOM",
+        "BSESN": "SENSEX:INDEXBOM",
+        "^BSESN": "SENSEX:INDEXBOM",
+    }
+    gf_ticker = gf_map.get(clean_sym, f"{clean_sym}:NSE")
+    url = f"https://www.google.com/finance/quote/{quote(gf_ticker, safe=':')}"
+    client = await get_http_client()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        resp = await client.get(url, headers=headers, timeout=8.0, follow_redirects=True)
+        if resp.status_code != 200 or not resp.text:
+            return None
+        m = re.search(r'data-last-price="([0-9]+(?:\.[0-9]+)?)"', resp.text)
+        if m:
+            val = float(m.group(1))
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return None
+
+
 async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, str]:
     now_ist = datetime.now(IST)
     sym = str(meta.get("symbol") or "NIFTY").strip().upper()
     cache_key = sym
+    default_spot = _STOCK_STATIC_SPOT_HINTS.get(sym, 1200.0)
 
-    if sym in ("NIFTY", "NIFTY50", "NIFTY 50"):
-        default_spot = 25670.0
-    elif sym == "BANKNIFTY":
-        default_spot = 52500.0
-    elif sym in ("SENSEX", "BSESN", "^BSESN"):
-        default_spot = 81500.0
-    else:
-        default_spot = 1200.0
-
-    # 1) 7:00 PM to 9:15 AM IST: prioritize Bhavcopy (EOD/closing data), then Yahoo/NSE/BSE/cache
-    if is_bhavcopy_window(now_ist):
+    # 1) After market close (15:30 IST) through 09:15 IST next morning: prioritize Bhavcopy EOD + Yahoo 1D
+    if not is_market_open(now_ist):
         bhav_val = await _fetch_bhavcopy_spot_price(sym, now_ist)
         if bhav_val is not None and bhav_val > 0:
             _LAST_FREE_SPOT_CACHE[cache_key] = (bhav_val, "BHAVCOPY_EOD", time.monotonic())
@@ -1623,12 +1703,17 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
         except Exception:
             pass
 
+        gf_val = await _fetch_google_finance_spot(sym)
+        if gf_val is not None and gf_val > 0:
+            _LAST_FREE_SPOT_CACHE[cache_key] = (gf_val, "GOOGLE_FINANCE_EOD", time.monotonic())
+            return gf_val, "GOOGLE_FINANCE_EOD"
+
         spot_val = await _fetch_nse_spot_price(sym)
         if spot_val is not None and spot_val > 0:
             _LAST_FREE_SPOT_CACHE[cache_key] = (spot_val, "NSE_BSE_FALLBACK", time.monotonic())
             return spot_val, "NSE_BSE_FALLBACK"
 
-    # 2) Market hours (9:15 AM - 3:30 PM IST) and rest of day: NSE/BSE & Yahoo
+    # 2) Market hours (09:15 - 15:30 IST): NSE/BSE -> Yahoo -> Google Finance -> Bhavcopy prev close
     else:
         spot_val = await _fetch_nse_spot_price(sym)
         if spot_val is not None and spot_val > 0:
@@ -1646,6 +1731,16 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
                     return val, "YAHOO_FEED"
         except Exception:
             pass
+
+        gf_val = await _fetch_google_finance_spot(sym)
+        if gf_val is not None and gf_val > 0:
+            _LAST_FREE_SPOT_CACHE[cache_key] = (gf_val, "GOOGLE_FINANCE_FEED", time.monotonic())
+            return gf_val, "GOOGLE_FINANCE_FEED"
+
+        bhav_val = await _fetch_bhavcopy_spot_price(sym, now_ist)
+        if bhav_val is not None and bhav_val > 0:
+            _LAST_FREE_SPOT_CACHE[cache_key] = (bhav_val, "BHAVCOPY_PREV_CLOSE", time.monotonic())
+            return bhav_val, "BHAVCOPY_PREV_CLOSE"
 
     cached = _LAST_FREE_SPOT_CACHE.get(cache_key)
     if cached and cached[0] > 0:
@@ -1672,6 +1767,8 @@ async def _build_free_option_chain_fallback(
     step = float(meta.get("strike_step") or 50)
     if step <= 0:
         step = 50.0
+    elif meta.get("segment") == "STOCK" and spot_price < 500 and step >= 10:
+        step = 2.5 if spot_price <= 350 else 5.0
     atm = round(spot_price / step) * step
     rows: List[Dict[str, Any]] = []
     total_ce_oi = 0.0
