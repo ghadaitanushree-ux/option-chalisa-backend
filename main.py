@@ -1749,15 +1749,62 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
     return default_spot, "STATIC_DEFAULT"
 
 
+async def _fetch_upstox_prev_close(
+    client: httpx.AsyncClient, instrument_key: str
+) -> Optional[float]:
+    if not instrument_key:
+        return None
+    try:
+        q_resp = await fetch_upstox_get(
+            client,
+            "/market-quote/quotes",
+            params={"instrument_key": instrument_key},
+        )
+        q_data = q_resp.get("data") or {}
+        for _, info in q_data.items():
+            if not isinstance(info, dict):
+                continue
+            ikey = info.get("instrument_token") or info.get("instrument_key")
+            if ikey and ikey != instrument_key and len(q_data) > 1:
+                continue
+            ohlc = info.get("ohlc") or {}
+            prev_c = ohlc.get("close")
+            if prev_c is not None:
+                val = float(prev_c)
+                if val > 0:
+                    return round(val, 2)
+    except Exception:
+        pass
+    return None
+
+
 async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> float:
-    sym = str(meta.get("symbol") or "NIFTY").strip().upper()
+    ikey = str(meta.get("instrument_key") or "").strip()
+
+    if resolve_effective_upstox_token() and ikey:
+        try:
+            client = await get_http_client()
+            upstox_prev = await _fetch_upstox_prev_close(client, ikey)
+            if upstox_prev and upstox_prev > 0:
+                return upstox_prev
+        except Exception:
+            pass
+
+    try:
+        bhav_bar = await _fetch_bhavcopy_eod_bar(meta)
+        if bhav_bar and float(bhav_bar.get("close") or 0) > 0:
+            bhav_c = round(float(bhav_bar["close"]), 2)
+            if abs(bhav_c - spot_price) > 1e-6:
+                return bhav_c
+    except Exception:
+        pass
+
     try:
         bars = await _fetch_yfinance_candles(meta, "1D")
         if bars and len(bars) >= 2:
             last_close = round(float(bars[-1]["close"]), 2)
             prev_bar_close = round(float(bars[-2]["close"]), 2)
             if prev_bar_close > 0:
-                # If latest bar is already today's live/EOD bar and differs from spot, or if we are on EOD bar:
                 if abs(last_close - spot_price) <= max(0.05, spot_price * 0.002):
                     return prev_bar_close
                 return last_close
@@ -1766,9 +1813,9 @@ async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> 
             if c0 > 0 and abs(c0 - spot_price) > 1e-6:
                 return c0
     except Exception:
-        pass   
-    return round(float(spot_price), 2)
+        pass
 
+    return round(float(spot_price), 2)
 
 async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
     spot_val, _ = await _resolve_free_spot_with_source(meta)
