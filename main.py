@@ -1749,6 +1749,30 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
     return default_spot, "STATIC_DEFAULT"
 
 
+async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> float:
+    sym = str(meta.get("symbol") or "NIFTY").strip().upper()
+    try:
+        bars = await _fetch_yfinance_candles(meta, "1D")
+        if bars and len(bars) >= 2:
+            last_close = round(float(bars[-1]["close"]), 2)
+            prev_bar_close = round(float(bars[-2]["close"]), 2)
+            if prev_bar_close > 0:
+                # If latest bar is already today's live/EOD bar and differs from spot, or if we are on EOD bar:
+                if abs(last_close - spot_price) <= max(0.05, spot_price * 0.002):
+                    return prev_bar_close
+                return last_close
+        elif bars and len(bars) == 1:
+            c0 = round(float(bars[0]["close"]), 2)
+            if c0 > 0 and abs(c0 - spot_price) > 1e-6:
+                return c0
+    except Exception:
+        pass
+    hint = _STOCK_STATIC_SPOT_HINTS.get(sym)
+    if hint and hint > 0:
+        return round(float(hint), 2)
+    return round(float(spot_price), 2)
+
+
 async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
     spot_val, _ = await _resolve_free_spot_with_source(meta)
     return spot_val
@@ -1850,6 +1874,13 @@ async def _build_free_option_chain_fallback(
             }
         )
 
+    prev_close_val = await _resolve_prev_close_price(meta, spot_price)
+    price_change_val = round(spot_price - prev_close_val, 2)
+    price_change_pct_val = (
+        round((price_change_val / prev_close_val) * 100.0, 2)
+        if prev_close_val > 0
+        else 0.0
+    )
     pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
     return {
         "source": free_spot_source,
@@ -1863,6 +1894,9 @@ async def _build_free_option_chain_fallback(
         "instrument_key": meta["instrument_key"],
         "fut_instrument_key": None,
         "spot_price": round(spot_price, 2),
+        "prev_close": prev_close_val,
+        "price_change": price_change_val,
+        "price_change_pct": price_change_pct_val,
         "underlying_spot_price": round(spot_price, 2),
         "fut_price": None,
         "expiry": chosen_expiry,
@@ -1981,6 +2015,13 @@ async def build_live_option_chain(
 
     now_ist = datetime.now(IST)
     market_open_flag = is_market_open(now_ist)
+    live_prev_close = await _resolve_prev_close_price(meta, float(spot_price))
+    live_price_change = round(float(spot_price) - live_prev_close, 2)
+    live_price_change_pct = (
+        round((live_price_change / live_prev_close) * 100.0, 2)
+        if live_prev_close > 0
+        else 0.0
+    )
 
     result = {
         "source": "UPSTOX_LIVE",
@@ -1988,6 +2029,9 @@ async def build_live_option_chain(
         "instrument_key": instrument_key,
         "fut_instrument_key": fut_instrument_key,
         "spot_price": spot_price,
+        "prev_close": live_prev_close,
+        "price_change": live_price_change,
+        "price_change_pct": live_price_change_pct,
         "underlying_spot_price": spot_price,
         "fut_price": fut_price,
         "expiry": chosen_expiry,
