@@ -1,3 +1,4 @@
+
 import asyncio
 from collections import deque
 import contextvars
@@ -2806,6 +2807,8 @@ async def _fetch_yfinance_candles(
     inflight_fut: asyncio.Future = loop.create_future()
     _FREE_CANDLE_INFLIGHT[cache_key] = inflight_fut
     try:
+        _sym_raw = str((meta or {}).get("symbol") or "NIFTY").strip().upper()
+        yf_symbol = _to_yfinance_symbol(_sym_raw)
         candles = await _fetch_direct_yahoo_candles(yf_symbol, norm_iv)
         if not candles:
             yf_sem = _get_yfinance_semaphore()
