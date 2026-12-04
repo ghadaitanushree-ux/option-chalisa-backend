@@ -1075,18 +1075,54 @@ async def evaluate_oi_drops(chain_data: Dict[str, Any]) -> List[Dict[str, Any]]:
     return triggered
 
 
-def _get_default_expiries(now_ist: Optional[datetime] = None) -> List[str]:
+def _get_default_expiries(
+    now_ist: Optional[datetime] = None,
+    symbol: Optional[str] = None,
+    meta: Optional[Dict[str, Any]] = None,
+) -> List[str]:
     curr = (now_ist or datetime.now(IST)).date()
-    days_ahead = (3 - curr.weekday()) % 7
-    first_exp = curr + timedelta(days=days_ahead)
-    second_exp = first_exp + timedelta(days=7)
-    third_exp = second_exp + timedelta(days=14)
-    return [
-        first_exp.strftime("%Y-%m-%d"),
-        second_exp.strftime("%Y-%m-%d"),
-        third_exp.strftime("%Y-%m-%d"),
-    ]
+    sym = str(symbol or (meta or {}).get("symbol") or "NIFTY").strip().upper()
+    known_indices = {
+        "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY",
+        "SENSEX", "BANKEX", "^NSEI", "^NSEBANK", "^BSESN",
+    }
+    inst_type = str((meta or {}).get("instrument_type") or (meta or {}).get("type") or "").upper()
+    is_index = (sym in known_indices) or ("INDEX" in inst_type)
 
+    if is_index:
+        days_ahead = (3 - curr.weekday()) % 7
+        first_exp = curr + timedelta(days=days_ahead)
+        second_exp = first_exp + timedelta(days=7)
+        third_exp = second_exp + timedelta(days=14)
+        return [
+            first_exp.strftime("%Y-%m-%d"),
+            second_exp.strftime("%Y-%m-%d"),
+            third_exp.strftime("%Y-%m-%d"),
+        ]
+
+    def _last_tuesday_of_month(year: int, month: int):
+        if month == 12:
+            next_month_first = curr.replace(year=year + 1, month=1, day=1)
+        else:
+            next_month_first = curr.replace(year=year, month=month + 1, day=1)
+        last_day = next_month_first - timedelta(days=1)
+        offset = (last_day.weekday() - 1) % 7
+        return last_day - timedelta(days=offset)
+
+    monthly_expiries: List[str] = []
+    y, m = curr.year, curr.month
+    for _ in range(6):
+        exp_dt = _last_tuesday_of_month(y, m)
+        if exp_dt >= curr:
+            monthly_expiries.append(exp_dt.strftime("%Y-%m-%d"))
+        if len(monthly_expiries) >= 3:
+            break
+        if m == 12:
+            y += 1
+            m = 1
+        else:
+            m += 1
+    return monthly_expiries
 
 async def _fetch_direct_yahoo_candles(
     yf_symbol: str, norm_iv: str
@@ -2360,7 +2396,7 @@ async def get_expiries(
     try:
         meta = resolve_symbol(symbol)
         if not effective_tok:
-            exps = _get_default_expiries()
+            exps = _get_default_expiries(symbol=symbol, meta=meta)
             return {
                 "symbol": meta["symbol"],
                 "expiry": exps[0],
