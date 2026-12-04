@@ -1907,7 +1907,7 @@ async def _build_free_option_chain_fallback(
             step = 50.0
 
     atm = round(spot_price / step) * step
-        rows: List[Dict[str, Any]] = []
+rows: List[Dict[str, Any]] = []
     total_ce_oi = 0.0
     total_pe_oi = 0.0
 
