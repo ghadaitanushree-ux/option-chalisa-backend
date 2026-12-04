@@ -1770,9 +1770,18 @@ async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> 
 
     try:
         bhav_bar = await _fetch_bhavcopy_eod_bar(meta)
-        if bhav_bar and float(bhav_bar.get("close") or 0) > 0:
-            bhav_c = round(float(bhav_bar["close"]), 2)
-            if abs(bhav_c - spot_price) > 1e-6:
+        if bhav_bar and isinstance(bhav_bar, dict):
+            raw_prev = (
+                bhav_bar.get("prev_close")
+                or bhav_bar.get("PREV_CLOSE")
+                or bhav_bar.get("prevClose")
+            )
+            if raw_prev is not None and float(raw_prev) > 0:
+                p_val = round(float(raw_prev), 2)
+                if abs(p_val - spot_price) > 1e-6:
+                    return p_val
+            bhav_c = round(float(bhav_bar.get("close") or 0), 2)
+            if bhav_c > 0 and abs(bhav_c - spot_price) > 1e-6:
                 return bhav_c
     except Exception:
         pass
@@ -1783,13 +1792,13 @@ async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> 
             last_close = round(float(bars[-1]["close"]), 2)
             prev_bar_close = round(float(bars[-2]["close"]), 2)
             if prev_bar_close > 0:
-                if abs(last_close - spot_price) <= max(1.0, spot_price * 0.003):
+                if abs(last_close - spot_price) <= max(1.0, spot_price * 0.005) or abs(last_close - prev_bar_close) <= 1e-6:
                     return prev_bar_close
                 return last_close
     except Exception:
         pass
 
-    return round(float(spot_price), 2)   
+    return round(float(spot_price), 2)
 async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
     spot_val, _ = await _resolve_free_spot_with_source(meta)
     return spot_val
