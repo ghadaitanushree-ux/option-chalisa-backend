@@ -1881,14 +1881,33 @@ async def _build_free_option_chain_fallback(
     expiries = _get_default_expiries(now_ist=now_ist, symbol=symbol, meta=meta)
     chosen_expiry = expiry if (expiry and expiry in expiries) else (expiries[0] if expiries else "2026-12-29")
     spot_price, free_spot_source = await _resolve_free_spot_with_source(meta)
+    seg = str(meta.get("segment") or "STOCK").upper()
+    sym_upper = str(meta.get("symbol") or symbol or "").upper()
+    configured_step = float(meta.get("strike_step") or 0)
 
-    step = float(meta.get("strike_step") or 50)
-    if step <= 0:
-        step = 50.0
-    elif meta.get("segment") == "STOCK" and spot_price < 500 and step >= 10:
-        step = 2.5 if spot_price <= 350 else 5.0
+    if seg == "INDEX":
+        if configured_step > 0:
+            step = configured_step
+        elif sym_upper in {"BANKNIFTY", "SENSEX"}:
+            step = 100.0
+        elif sym_upper == "MIDCPNIFTY":
+            step = 25.0
+        else:
+            step = 50.0
+    else:
+        if spot_price <= 250:
+            step = 2.5
+        elif spot_price <= 500:
+            step = 5.0
+        elif spot_price <= 1000:
+            step = 10.0
+        elif spot_price <= 2500:
+            step = 20.0
+        else:
+            step = 50.0
+
     atm = round(spot_price / step) * step
-    rows: List[Dict[str, Any]] = []
+        rows: List[Dict[str, Any]] = []
     total_ce_oi = 0.0
     total_pe_oi = 0.0
 
