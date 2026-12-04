@@ -1758,7 +1758,12 @@ async def _resolve_free_spot_with_source(meta: Dict[str, Any]) -> Tuple[float, s
     return default_spot, "STATIC_DEFAULT"
 
 async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> float:
+    spot_val = round(float(spot_price or 0.0), 2)
+    if spot_val <= 0:
+        return 0.0
+
     ikey = str(meta.get("instrument_key") or "").strip()
+    sym = str(meta.get("symbol") or "NIFTY").strip().upper()
 
     if resolve_effective_upstox_token() and ikey:
         try:
@@ -1766,14 +1771,10 @@ async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> 
             if u_bars and len(u_bars) >= 2:
                 last_c = round(float(u_bars[-1]["close"]), 2)
                 prev_c = round(float(u_bars[-2]["close"]), 2)
-                if prev_c > 0:
-                    if abs(last_c - spot_price) <= max(1.0, spot_price * 0.003):
-                        return prev_c
+                if prev_c > 0 and abs(prev_c - spot_val) > 1e-6:
+                    return prev_c
+                if last_c > 0 and abs(last_c - spot_val) > 1e-6:
                     return last_c
-            elif u_bars and len(u_bars) == 1:
-                c0 = round(float(u_bars[0]["close"]), 2)
-                if c0 > 0 and abs(c0 - spot_price) > 1e-6:
-                    return c0
         except Exception:
             pass
 
@@ -1787,27 +1788,36 @@ async def _resolve_prev_close_price(meta: Dict[str, Any], spot_price: float) -> 
             )
             if raw_prev is not None and float(raw_prev) > 0:
                 p_val = round(float(raw_prev), 2)
-                if abs(p_val - spot_price) > 1e-6:
+                if abs(p_val - spot_val) > 1e-6:
                     return p_val
-            bhav_c = round(float(bhav_bar.get("close") or 0), 2)
-            if bhav_c > 0 and abs(bhav_c - spot_price) > 1e-6:
-                return bhav_c
     except Exception:
         pass
 
     try:
         bars = await _fetch_yfinance_candles(meta, "1D")
         if bars and len(bars) >= 2:
-            last_close = round(float(bars[-1]["close"]), 2)
-            prev_bar_close = round(float(bars[-2]["close"]), 2)
-            if prev_bar_close > 0:
-                if abs(last_close - spot_price) <= max(1.0, spot_price * 0.005) or abs(last_close - prev_bar_close) <= 1e-6:
-                    return prev_bar_close
-                return last_close
+            last_c = round(float(bars[-1]["close"]), 2)
+            prev_c = round(float(bars[-2]["close"]), 2)
+            if abs(last_c - spot_val) <= max(2.0, spot_val * 0.01) and prev_c > 0 and abs(prev_c - spot_val) > 1e-6:
+                return prev_c
+            if prev_c > 0 and abs(prev_c - spot_val) > 1e-6:
+                return prev_c
+            if last_c > 0 and abs(last_c - spot_val) > 1e-6:
+                return last_c
     except Exception:
         pass
 
-    return round(float(spot_price), 2)
+    try:
+        yf_sym = _to_yfinance_symbol(sym)
+        raw_bars = await _fetch_direct_yahoo_candles(yf_sym, "1D")
+        if raw_bars and len(raw_bars) >= 2:
+            prev_c = round(float(raw_bars[-2]["close"]), 2)
+            if prev_c > 0 and abs(prev_c - spot_val) > 1e-6:
+                return prev_c
+    except Exception:
+        pass
+
+    return spot_val
 async def _resolve_free_spot_price(meta: Dict[str, Any]) -> float:
     spot_val, _ = await _resolve_free_spot_with_source(meta)
     return spot_val
