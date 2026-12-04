@@ -1866,7 +1866,7 @@ async def _build_free_option_chain_fallback(
     meta = resolve_symbol(symbol)
     now_ist = datetime.now(IST)
     expiries = _get_default_expiries(now_ist=now_ist, symbol=symbol, meta=meta)
-chosen_expiry = expiry if (expiry and expiry in expiries) else (expiries[0] if expiries else "2026-12-29")
+    chosen_expiry = expiry if (expiry and expiry in expiries) else (expiries[0] if expiries else "2026-12-29")
     spot_price, free_spot_source = await _resolve_free_spot_with_source(meta)
 
     step = float(meta.get("strike_step") or 50)
