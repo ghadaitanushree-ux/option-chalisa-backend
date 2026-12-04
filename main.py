@@ -1089,7 +1089,10 @@ def _get_default_expiries(
     inst_type = str((meta or {}).get("instrument_type") or (meta or {}).get("type") or "").upper()
     is_index = (sym in known_indices) or ("INDEX" in inst_type)
 
-    if is_index:
+    weekly_tuesday_indices = {"NIFTY", "^NSEI"}
+    weekly_thursday_indices = {"SENSEX", "^BSESN"}
+
+    if sym in weekly_tuesday_indices:
         days_ahead = (1 - curr.weekday()) % 7
         first_exp = curr + timedelta(days=days_ahead)
         second_exp = first_exp + timedelta(days=7)
@@ -1100,6 +1103,16 @@ def _get_default_expiries(
             third_exp.strftime("%Y-%m-%d"),
         ]
 
+    if sym in weekly_thursday_indices:
+        days_ahead = (3 - curr.weekday()) % 7
+        first_exp = curr + timedelta(days=days_ahead)
+        second_exp = first_exp + timedelta(days=7)
+        third_exp = second_exp + timedelta(days=14)
+        return [
+            first_exp.strftime("%Y-%m-%d"),
+            second_exp.strftime("%Y-%m-%d"),
+            third_exp.strftime("%Y-%m-%d"),
+        ]
     def _last_tuesday_of_month(year: int, month: int):
         if month == 12:
             next_month_first = curr.replace(year=year + 1, month=1, day=1)
