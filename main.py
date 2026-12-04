@@ -1336,16 +1336,25 @@ def _store_bhavcopy_bar(
         return
     key = sym.upper().strip()
     now_mono = time.monotonic()
+    prev_cached = _BHAVCOPY_OHLC_CACHE.get(key)
+    prev_bar_obj = prev_cached[0] if prev_cached and isinstance(prev_cached[0], dict) else {}
+    prev_close_val = float(prev_bar_obj.get("close") or 0.0)
+    if str(prev_bar_obj.get("time") or "")[:10] == str(date_str)[:10]:
+        prev_close_val = float(prev_bar_obj.get("prev_close") or 0.0)
+
     o_clean = round(o_val if o_val > 0 else c_val, 2)
     h_clean = round(max(h_val, o_clean, c_val) if h_val > 0 else max(o_clean, c_val), 2)
     l_clean = round(min(l_val, o_clean, c_val) if l_val > 0 else min(o_clean, c_val), 2)
     c_clean = round(c_val, 2)
+    prev_clean = round(prev_close_val, 2) if prev_close_val > 0 and abs(prev_close_val - c_clean) > 1e-6 else None
+
     bar = {
         "time": date_str,
         "open": o_clean,
         "high": h_clean,
         "low": l_clean,
         "close": c_clean,
+        "prev_close": prev_clean,
         "volume": max(0, int(vol_val)),
         "oi": 0,
         "source": source_tag,
