@@ -1090,7 +1090,7 @@ def _get_default_expiries(
     is_index = (sym in known_indices) or ("INDEX" in inst_type)
 
     if is_index:
-        days_ahead = (3 - curr.weekday()) % 7
+        days_ahead = (1 - curr.weekday()) % 7
         first_exp = curr + timedelta(days=days_ahead)
         second_exp = first_exp + timedelta(days=7)
         third_exp = second_exp + timedelta(days=14)
@@ -2415,7 +2415,7 @@ async def get_expiries(
             }
         except Exception as exc:
             if _is_auth_error(exc):
-                exps = _get_default_expiries()
+                exps = _get_default_expiries(symbol=symbol, meta=meta)
                 return {
                     "symbol": meta["symbol"],
                     "expiry": exps[0],
