@@ -1929,7 +1929,7 @@ async def _build_free_option_chain_fallback(
 
         ce_ltp = round(fwd_intrinsic_ce + ce_tv, 2)
         pe_ltp = round(fwd_intrinsic_pe + pe_tv, 2)
-                ce_oi = float(
+        ce_oi = float(
             int(
                 max(
                     50_000,
