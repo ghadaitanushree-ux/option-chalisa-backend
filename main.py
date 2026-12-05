@@ -2077,7 +2077,16 @@ async def _build_free_option_chain_fallback(
         exp_norm = _normalize_fo_expiry(chosen_expiry)
         fo_ce = _FO_BHAVCOPY_CACHE.get((sym_upper, exp_norm, "CE", float(strike)))
         fo_pe = _FO_BHAVCOPY_CACHE.get((sym_upper, exp_norm, "PE", float(strike)))
-        
+        if not fo_ce:
+            for (k_sym, k_exp, k_opt, k_str), k_val in _FO_BHAVCOPY_CACHE.items():
+                if k_sym == sym_upper and k_opt == "CE" and abs(float(k_str) - float(strike)) < 0.01 and (exp_norm in str(k_exp) or str(k_exp) in exp_norm):
+                    fo_ce = k_val
+                    break
+        if not fo_pe:
+            for (k_sym, k_exp, k_opt, k_str), k_val in _FO_BHAVCOPY_CACHE.items():
+                if k_sym == sym_upper and k_opt == "PE" and abs(float(k_str) - float(strike)) < 0.01 and (exp_norm in str(k_exp) or str(k_exp) in exp_norm):
+                    fo_pe = k_val
+                    break
         if fo_ce and fo_ce.get("ltp", 0) > 0:
             ce_ltp = float(fo_ce["ltp"])
             if fo_ce.get("oi", 0) > 0:
