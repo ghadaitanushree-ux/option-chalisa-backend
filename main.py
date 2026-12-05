@@ -1916,9 +1916,6 @@ async def _build_free_option_chain_fallback(
         dist = abs(spot_price - strike)
         intrinsic_ce = max(0.0, spot_price - strike)
         intrinsic_pe = max(0.0, strike - spot_price)
-        
-        intrinsic_ce = max(0.0, spot_price - strike)
-        intrinsic_pe = max(0.0, strike - spot_price)
 
         iv_factor = max(0.65, min(1.8, (iv if "iv" in locals() and iv else 14.5) / 14.5))
         time_decay = math.exp(-((dist / max(step * 5.5, 1.0)) ** 2))
