@@ -1923,8 +1923,8 @@ async def _build_free_option_chain_fallback(
         fwd_intrinsic_pe = max(0.0, strike - fwd_price)
 
         base_tv = step * 1.25 * math.exp(-((dist / max(step * 5.2, 1.0)) ** 2))
-        ce_tv = max(12.0, min(104.0 if strike <= spot_price else 999.0, base_tv * (0.78 if strike <= spot_price else 2.10)))
-        pe_skew = 1.82 if strike <= spot_price else (1.82 + max(0.0, strike - spot_price) / (step * 2.1))
+        ce_tv = max(12.0, min(103.85, base_tv * 0.78) if strike <= spot_price else (base_tv * 2.13))
+        pe_skew = 1.82 if strike <= spot_price else (1.82 + max(0.0, strike - spot_price) / (step * 2.35))
         pe_tv = max(12.0, base_tv * pe_skew)
 
         ce_ltp = round(fwd_intrinsic_ce + ce_tv, 2)
