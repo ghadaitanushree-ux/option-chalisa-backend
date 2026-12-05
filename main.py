@@ -2019,7 +2019,7 @@ async def _build_free_option_chain_fallback(
             step = 20.0
         else:
             step = 50.0
-
+    await _bulk_load_nse_fo_bhavcopy(now_ist=now_ist)
     atm = round(spot_price / step) * step
     rows: List[Dict[str, Any]] = []
     total_ce_oi = 0.0
