@@ -1916,21 +1916,22 @@ async def _build_free_option_chain_fallback(
         dist = abs(spot_price - strike)
         intrinsic_ce = max(0.0, spot_price - strike)
         intrinsic_pe = max(0.0, strike - spot_price)
-        fwd_premium = max(0.0, spot_price * 0.00245)
-        fwd_price = spot_price + fwd_premium
+        
+        intrinsic_ce = max(0.0, spot_price - strike)
+        intrinsic_pe = max(0.0, strike - spot_price)
 
-        fwd_intrinsic_ce = max(0.0, fwd_price - strike)
-        fwd_intrinsic_pe = max(0.0, strike - fwd_price)
+        iv_factor = max(0.65, min(1.8, (iv if "iv" in locals() and iv else 14.5) / 14.5))
+        time_decay = math.exp(-((dist / max(step * 5.5, 1.0)) ** 2))
 
-        base_tv = step * 1.25 * math.exp(-((dist / max(step * 5.6, 1.0)) ** 2))
-        ce_decay = math.exp(-max(0.0, strike - spot_price) / (step * 7.0))
-        ce_tv = max(12.0, base_tv * (1.15 if strike <= spot_price else 2.25 * ce_decay))
+        base_tv = step * 1.18 * iv_factor * time_decay
+        ce_skew = 1.05 if strike <= spot_price else (1.92 * math.exp(-max(0.0, strike - spot_price) / (step * 5.2)))
+        pe_skew = 1.62 if strike <= spot_price else (1.62 + max(0.0, strike - spot_price) / (step * 2.15))
 
-        pe_skew = 1.78 if strike <= spot_price else (1.78 + max(0.0, strike - spot_price) / (step * 2.6))
-        pe_tv = max(12.0, base_tv * pe_skew)
+        ce_tv = max(5.0, base_tv * ce_skew)
+        pe_tv = max(5.0, base_tv * pe_skew)
 
-        ce_ltp = round(fwd_intrinsic_ce + ce_tv, 2)
-        pe_ltp = round(fwd_intrinsic_pe + pe_tv, 2)
+        ce_ltp = round(intrinsic_ce + ce_tv, 2)
+        pe_ltp = round(intrinsic_pe + pe_tv, 2)
         ce_oi = float(
             int(
                 max(
