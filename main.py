@@ -1650,6 +1650,7 @@ async def _bulk_load_nse_fo_bhavcopy(
         for url in nse_fo_urls:
             try:
                 resp = await client.get(url, headers=headers, timeout=12.0)
+            print(f"[FO_BHAVCOPY] tried={url} status={resp.status_code} bytes={len(resp.content)}")    
                 if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
                     continue
                 with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
@@ -1707,6 +1708,7 @@ async def _bulk_load_nse_fo_bhavcopy(
 
                     if len(_FO_BHAVCOPY_CACHE) > count_before:
                         _FO_BHAVCOPY_LOADED_DATES.add(ymd)
+                print(f"[FO_BHAVCOPY] LOADED ymd={ymd} total_cached={len(_FO_BHAVCOPY_CACHE)}")        
                         loaded_any = True
                         break
             except Exception:
