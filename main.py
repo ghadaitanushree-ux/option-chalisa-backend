@@ -1707,7 +1707,6 @@ async def _bulk_load_nse_fo_bhavcopy(
 
                     if len(_FO_BHAVCOPY_CACHE) > count_before:
                         _FO_BHAVCOPY_LOADED_DATES.add(ymd)
-                print(f"[FO_BHAVCOPY] LOADED ymd={ymd} total_cached={len(_FO_BHAVCOPY_CACHE)}")        
                         loaded_any = True
                         break
             except Exception:
