@@ -1597,11 +1597,125 @@ async def _ensure_bhavcopy_loaded(now_ist: Optional[datetime] = None) -> None:
         await asyncio.gather(
             _bulk_load_nse_index_bhavcopy(client, nse_headers, cand_dates),
             _bulk_load_nse_cm_bhavcopy(client, nse_headers, cand_dates),
+            _bulk_load_nse_fo_bhavcopy(client, nse_headers, cand_dates),
             _bulk_load_bse_bhavcopy(client, cand_dates),
             return_exceptions=True,
         )
         _BHAVCOPY_DOWNLOADED_DATES[day_bucket] = time.monotonic()
+_FO_BHAVCOPY_CACHE: Dict[Tuple[str, str, str, float], Dict[str, Any]] = {}
+_FO_BHAVCOPY_LOADED_DATES: Set[str] = set()
 
+
+def _normalize_fo_option_type(val: str) -> str:
+    s = (val or "").strip().upper()
+    if s in {"CE", "CALL", "C"}:
+        return "CE"
+    if s in {"PE", "PUT", "P"}:
+        return "PE"
+    return s
+
+
+def _normalize_fo_expiry(raw_exp: str) -> str:
+    s = (raw_exp or "").strip()
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%B-%Y", "%d/%m/%Y", "%Y%m%d"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return s
+
+
+async def _bulk_load_nse_fo_bhavcopy(
+    client: httpx.AsyncClient,
+    headers: Dict[str, str],
+    candidate_dates: List[datetime],
+) -> bool:
+    import zipfile
+
+    loaded_any = False
+    for d in candidate_dates:
+        ymd = d.strftime("%Y%m%d")
+        if ymd in _FO_BHAVCOPY_LOADED_DATES:
+            loaded_any = True
+            continue
+
+        date_iso = d.strftime("%Y-%m-%d")
+        nse_fo_urls = [
+            f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{ymd}_F_0000.csv.zip",
+            f"https://archives.nseindia.com/content/historical/DERIVATIVES/{d.strftime('%Y')}/{d.strftime('%b').upper()}/fo{d.strftime('%d%b%Y').upper()}bhav.csv.zip",
+        ]
+
+        for url in nse_fo_urls:
+            try:
+                resp = await client.get(url, headers=headers, timeout=12.0)
+                if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
+                    continue
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+                    if not csv_names:
+                        continue
+                    raw_text = zf.read(csv_names[0]).decode("utf-8", errors="ignore")
+                    reader = csv.DictReader(io.StringIO(raw_text))
+                    count_before = len(_FO_BHAVCOPY_CACHE)
+
+                    for row in reader:
+                        norm = {str(k).strip().upper(): (str(v).strip() if v is not None else "") for k, v in row.items() if k}
+                        sym = (norm.get("TCKRSYMB") or norm.get("SYMBOL") or "").upper()
+                        inst = (norm.get("FININSTRM") or norm.get("INSTRUMENT") or "").upper()
+                        opt_type = _normalize_fo_option_type(
+                            norm.get("OPTTYP") or norm.get("OPTION_TYP") or norm.get("OPTIONTYPE") or ""
+                        )
+                        if opt_type not in {"CE", "PE"}:
+                            continue
+                        if inst and inst not in {"IDO", "STO", "OPTIDX", "OPTSTK"}:
+                            continue
+
+                        strike_raw = norm.get("STRKPRIC") or norm.get("STRIKE_PR") or norm.get("STRIKEPRICE") or ""
+                        exp_raw = norm.get("XPRYDT") or norm.get("EXPIRY_DT") or norm.get("EXPIRYDATE") or ""
+                        close_raw = norm.get("CLSPRI") or norm.get("CLOSE") or norm.get("SETTLPRIC") or norm.get("SETTLE_PR") or ""
+                        oi_raw = norm.get("OPNINT") or norm.get("OPEN_INT") or "0"
+                        vol_raw = norm.get("TTLTRDVOL") or norm.get("VAL_INLAKH") or norm.get("CONTRACTS") or "0"
+
+                        try:
+                            strike_val = float(strike_raw)
+                            ltp_val = float(close_raw)
+                        except (TypeError, ValueError):
+                            continue
+
+                        if not sym or strike_val <= 0 or ltp_val <= 0:
+                            continue
+
+                        exp_iso = _normalize_fo_expiry(exp_raw)
+                        try:
+                            oi_val = float(oi_raw)
+                        except (TypeError, ValueError):
+                            oi_val = 0.0
+                        try:
+                            vol_val = int(float(vol_raw))
+                        except (TypeError, ValueError):
+                            vol_val = 0
+
+                        key = (sym, exp_iso, opt_type, strike_val)
+                        _FO_BHAVCOPY_CACHE[key] = {
+                            "ltp": round(ltp_val, 2),
+                            "oi": oi_val,
+                            "volume": vol_val,
+                            "as_of": date_iso,
+                        }
+
+                    if len(_FO_BHAVCOPY_CACHE) > count_before:
+                        _FO_BHAVCOPY_LOADED_DATES.add(ymd)
+                        loaded_any = True
+                        break
+            except Exception:
+                continue
+
+        if loaded_any:
+            break
+
+    return loaded_any
 
 async def _fetch_bhavcopy_eod_bar(
     meta: Dict[str, Any], now_ist: Optional[datetime] = None
@@ -1949,9 +2063,23 @@ async def _build_free_option_chain_fallback(
         )
         ce_prev = ce_oi * 0.92
         pe_prev = pe_oi * 0.91
-
-        total_ce_oi += ce_oi
-        total_pe_oi += pe_oi
+        exp_norm = _normalize_fo_expiry(chosen_expiry)
+        fo_ce = _FO_BHAVCOPY_CACHE.get((sym_upper, exp_norm, "CE", float(strike)))
+        fo_pe = _FO_BHAVCOPY_CACHE.get((sym_upper, exp_norm, "PE", float(strike)))
+        
+        if fo_ce and fo_ce.get("ltp", 0) > 0:
+            ce_ltp = float(fo_ce["ltp"])
+            if fo_ce.get("oi", 0) > 0:
+                ce_oi = float(fo_ce["oi"])
+                ce_prev = ce_oi * 0.92
+        
+        if fo_pe and fo_pe.get("ltp", 0) > 0:
+            pe_ltp = float(fo_pe["ltp"])
+            if fo_pe.get("oi", 0) > 0:
+                pe_oi = float(fo_pe["oi"])
+                pe_prev = pe_oi * 0.91
+                total_ce_oi += ce_oi
+                total_pe_oi += pe_oi
 
         rows.append(
             {
