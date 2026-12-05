@@ -1917,12 +1917,12 @@ async def _build_free_option_chain_fallback(
         intrinsic_ce = max(0.0, spot_price - strike)
         intrinsic_pe = max(0.0, strike - spot_price)
         time_val = max(
-            4.0, step * 0.45 * math.exp(-((dist / max(step * 4.0, 1.0)) ** 2))
+            6.0, step * 1.15 * math.exp(-((dist / max(step * 4.5, 1.0)) ** 2))
         )
+        carry = round(max(step * 0.35, spot_price * 0.0006), 2)
 
-        ce_ltp = round(intrinsic_ce + time_val, 2)
-        pe_ltp = round(intrinsic_pe + time_val, 2)
-
+        ce_ltp = round(intrinsic_ce + time_val + (carry if strike <= spot_price else carry * 0.35), 2)
+        pe_ltp = round(intrinsic_pe + time_val + (carry if strike >= spot_price else carry * 0.35), 2)
         ce_oi = float(
             int(
                 max(
