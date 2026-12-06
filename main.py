@@ -2039,14 +2039,18 @@ async def _build_free_option_chain_fallback(
             step = 50.0
     if not _FO_BHAVCOPY_CACHE:
         try:
-            cand_dates = [now_ist.date() - timedelta(days=i) for i in range(7)]
+            cand_dates = [now_ist.date() - timedelta(days=i) for i in range(3)]
             nse_hdrs = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 "Accept": "*/*",
                 "Referer": "https://www.nseindia.com/",
             }
-            async with httpx.AsyncClient(follow_redirects=True) as nse_client:
-                await _bulk_load_nse_fo_bhavcopy(nse_client, nse_hdrs, cand_dates)
+        async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as nse_client:
+            await asyncio.wait_for(
+                _bulk_load_nse_fo_bhavcopy(nse_client, nse_hdrs, cand_dates),
+                timeout=8.0,
+            )
+
         except Exception:
             pass
     atm = round(spot_price / step) * step
