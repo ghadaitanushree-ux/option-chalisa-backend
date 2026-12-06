@@ -1794,8 +1794,8 @@ async def _bulk_load_nse_fo_bhavcopy(
             if loaded_for_date:
                 break
 
-        if loaded_any:
-            break        
+            if loaded_any:
+                break        
 
     return loaded_any
 
