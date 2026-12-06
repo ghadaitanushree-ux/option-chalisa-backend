@@ -1659,81 +1659,143 @@ async def _bulk_load_nse_fo_bhavcopy(
             loaded_any = True
             continue
 
-        date_iso = d.strftime("%Y-%m-%d")
+date_iso = d.strftime("%Y-%m-%d")
+        dmy_short = d.strftime("%d%m%y")
+        dmy_upper = d.strftime("%d%b%Y").upper()
+        mon_upper = d.strftime("%b").upper()
+        yr_full = d.strftime("%Y")
+
         nse_fo_urls = [
-            f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{ymd}_F_0000.csv.zip",
-            f"https://archives.nseindia.com/content/historical/DERIVATIVES/{d.strftime('%Y')}/{d.strftime('%b').upper()}/fo{d.strftime('%d%b%Y').upper()}bhav.csv.zip",
+            f"https://nsearchives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
+            f"https://archives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
+            f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_F0_0_0_0_{ymd}_F_0000.csv.zip",
+            f"https://archives.nseindia.com/content/historical/DERIVATIVES/{yr_full}/{mon_upper}/fo{dmy_upper}bhav.csv.zip",
         ]
 
+        loaded_for_date = False
         for url in nse_fo_urls:
             try:
-                resp = await client.get(url, headers=headers, timeout=15.0)    
+                resp = await client.get(url, headers=headers, timeout=15.0)
                 if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
                     print(f"[BHAVCOPY_SKIP] url={url} status={resp.status_code}")
                     continue
+
                 with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
                     csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
                     if not csv_names:
                         continue
-                    raw_text = zf.read(csv_names[0]).decode("utf-8", errors="ignore")
-                    reader = csv.DictReader(io.StringIO(raw_text))
+
+                    op_names = [n for n in csv_names if n.lower().startswith("op")]
+                    target_csvs = op_names + [n for n in csv_names if n not in op_names]
+
                     count_before = len(_FO_BHAVCOPY_CACHE)
+                    for csv_name in target_csvs:
+                        raw_text = zf.read(csv_name).decode("utf-8", errors="ignore")
+                        reader = csv.DictReader(io.StringIO(raw_text))
 
-                    for row in reader:
-                        norm = {str(k).strip().upper(): (str(v).strip() if v is not None else "") for k, v in row.items() if k}
-                        sym = (norm.get("TCKRSYMB") or norm.get("SYMBOL") or "").upper()
-                        inst = (norm.get("FININSTRM") or norm.get("INSTRUMENT") or "").upper()
-                        opt_type = _normalize_fo_option_type(
-                            norm.get("OPTTYP") or norm.get("OPTION_TYP") or norm.get("OPTIONTYPE") or ""
-                        )
-                        if opt_type not in {"CE", "PE"}:
-                            continue
-                        if inst and inst not in {"IDO", "STO", "OPTIDX", "OPTSTK"}:
-                            continue
+                        for row in reader:
+                            norm = {
+                                (k or "").strip().upper(): ((v or "").strip() if v is not None else "")
+                                for k, v in row.items()
+                                if k is not None
+                            }
 
-                        strike_raw = norm.get("STRKPRIC") or norm.get("STRIKE_PR") or norm.get("STRIKEPRICE") or ""
-                        exp_raw = norm.get("XPRYDT") or norm.get("EXPIRY_DT") or norm.get("EXPIRYDATE") or ""
-                        close_raw = norm.get("CLSPRI") or norm.get("CLOSE") or norm.get("SETTLPRIC") or norm.get("SETTLE_PR") or ""
-                        oi_raw = norm.get("OPNINT") or norm.get("OPEN_INT") or "0"
-                        vol_raw = norm.get("TTLTRDVOL") or norm.get("VAL_INLAKH") or norm.get("CONTRACTS") or "0"
+                            contract_str = (
+                                norm.get("CONTRACT_D")
+                                or norm.get("CONTRACT_DESC")
+                                or norm.get("CONTRACT")
+                                or ""
+                            ).upper()
 
-                        try:
-                            strike_val = float(strike_raw)
-                            ltp_val = float(close_raw)
-                        except (TypeError, ValueError):
-                            continue
+                            sym = (norm.get("TCKRSYMB") or norm.get("SYMBOL") or "").upper()
+                            inst = (norm.get("FININSTRM") or norm.get("INSTRUMENT") or "").upper()
+                            raw_exp = norm.get("XPRYDT") or norm.get("EXPIRY_DT") or norm.get("EXPIRY") or ""
+                            raw_strike = norm.get("STRKPRIC") or norm.get("STRIKE_PR") or norm.get("STRIKE") or ""
+                            opt_type = _normalize_fo_option_type(
+                                norm.get("OPTTYP") or norm.get("OPTION_TYP") or norm.get("OPTIONTYPE") or ""
+                            )
 
-                        if not sym or strike_val <= 0 or ltp_val <= 0:
-                            continue
+                            if contract_str and (not sym or not opt_type or not raw_strike):
+                                import re
 
-                        exp_iso = _normalize_fo_expiry(exp_raw)
-                        try:
-                            oi_val = float(oi_raw)
-                        except (TypeError, ValueError):
-                            oi_val = 0.0
-                        try:
-                            vol_val = int(float(vol_raw))
-                        except (TypeError, ValueError):
-                            vol_val = 0
+                                m = re.match(
+                                    r"^(OPTIDX|OPTSTK|FUTIDX|FUTSTK)([A-Z0-9&-]+?)(\d{2}-[A-Z]{3}-\d{4})(CE|PE|XX)([0-9]+(?:\.[0-9]+)?)$",
+                                    contract_str,
+                                )
+                                if m:
+                                    inst = inst or m.group(1)
+                                    sym = sym or m.group(2)
+                                    raw_exp = raw_exp or m.group(3)
+                                    opt_type = opt_type or _normalize_fo_option_type(m.group(4))
+                                    raw_strike = raw_strike or m.group(5)
 
-                        key = (sym, exp_iso, opt_type, strike_val)
-                        _FO_BHAVCOPY_CACHE[key] = {
-                            "ltp": round(ltp_val, 2),
-                            "oi": oi_val,
-                            "volume": vol_val,
-                            "as_of": date_iso,
-                        }
+                            if opt_type not in {"CE", "PE"}:
+                                continue
+                            if inst and inst not in {"IDO", "STO", "OPTIDX", "OPTSTK"}:
+                                continue
+                            if not sym or not raw_strike:
+                                continue
 
-                    if len(_FO_BHAVCOPY_CACHE) > count_before:
-                        _FO_BHAVCOPY_LOADED_DATES.add(ymd)
-                        loaded_any = True
-                        break
-            except Exception as exc:
-                print(f"[BHAVCOPY_ERR] url={url} err={exc}")
-                continue
+                            try:
+                                strike_val = float(raw_strike)
+                            except ValueError:
+                                continue
+
+                            exp_norm = _normalize_fo_expiry(raw_exp)
+                            if not exp_norm:
+                                continue
+
+                            close_raw = norm.get("CLOSE_PRIC") or norm.get("CLSPRIC") or norm.get("CLOSE") or ""
+                            settle_raw = norm.get("SETTLEMENT") or norm.get("SETTL_PR") or norm.get("STTLMNTPRIC") or ""
+
+                            ltp_val = None
+                            for p_raw in (close_raw, settle_raw):
+                                if p_raw:
+                                    try:
+                                        p_num = float(p_raw)
+                                        if p_num > 0:
+                                            ltp_val = p_num
+                                            break
+                                    except ValueError:
+                                        pass
+                            if ltp_val is None or ltp_val <= 0:
+                                continue
+
+                            oi_raw = norm.get("OI_NO_CON") or norm.get("OPEN_INT") or norm.get("OPNINTRST") or "0"
+                            try:
+                                oi_val = float(oi_raw)
+                            except ValueError:
+                                oi_val = 0.0
+
+                            vol_raw = norm.get("TTLTRDVOL") or norm.get("VAL_INLAKH") or norm.get("CONTRACTS") or "0"
+                            try:
+                                vol_val = int(float(vol_raw))
+                            except ValueError:
+                                vol_val = 0
+
+                            key = (sym, exp_norm, opt_type, strike_val)
+                            _FO_BHAVCOPY_CACHE[key] = {
+                                "ltp": round(float(ltp_val), 2),
+                                "oi": oi_val,
+                                "volume": vol_val,
+                                "as_of": date_iso,
+                            }
+
+                if len(_FO_BHAVCOPY_CACHE) > count_before:
+                    _FO_BHAVCOPY_LOADED_DATES.add(ymd)
+                    loaded_any = True
+                    loaded_for_date = True
+                    break
+
+        except Exception as exc:
+            print(f"[BHAVCOPY_ERR] url={url} err={exc}")
+            continue
+
+            if loaded_for_date:
+                break
 
         if loaded_any:
-            break
+            break        
 
     return loaded_any
 
