@@ -1620,8 +1620,7 @@ async def _ensure_bhavcopy_loaded(now_ist: Optional[datetime] = None) -> None:
             return_exceptions=True,
         )
         _BHAVCOPY_DOWNLOADED_DATES[day_bucket] = time.monotonic()
-_FO_BHAVCOPY_CACHE: Dict[Tuple[str, str, str, float], Dict[str, Any]] = {}
-_FO_BHAVCOPY_LOADED_DATES: Set[str] = set()
+
 
 
 def _normalize_fo_option_type(val: str) -> str:
