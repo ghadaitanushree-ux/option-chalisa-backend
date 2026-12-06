@@ -1772,8 +1772,21 @@ async def _bulk_load_nse_fo_bhavcopy(
                             if not exp_norm:
                                 continue
 
-                            close_raw = norm.get("CLOSE_PRIC") or norm.get("CLSPRIC") or norm.get("CLOSE") or ""
-                            settle_raw = norm.get("SETTLEMENT") or norm.get("SETTL_PR") or norm.get("STTLMNTPRIC") or ""
+                close_raw = (
+                    norm.get("CLOSE_PRIC")
+                    or norm.get("CLSPRIC")
+                    or norm.get("CLS_PRIC")
+                    or norm.get("CLOSE")
+                    or ""
+                )
+                settle_raw = (
+                    norm.get("SETTLEMENT")
+                    or norm.get("SETTL_PR")
+                    or norm.get("STTLMNTPRIC")
+                    or norm.get("STTLM_PRIC")
+                    or ""
+                )
+                
 
                             ltp_val = None
                             for p_raw in (close_raw, settle_raw):
