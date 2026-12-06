@@ -2041,7 +2041,7 @@ async def _build_free_option_chain_fallback(
             step = 50.0
     if not _FO_BHAVCOPY_CACHE:
         try:
-            cand_dates = [now_ist.date() - timedelta(days=i) for i in range(3)]
+            cand_dates = [now_ist.date() - timedelta(days=i) for i in range(5)]
             nse_hdrs = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 "Accept": "*/*",
@@ -2053,8 +2053,8 @@ async def _build_free_option_chain_fallback(
                     timeout=8.0,
             )
 
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[FREE_OC_BHAVCOPY_ERR] err={exc}")
     atm = round(spot_price / step) * step
     rows: List[Dict[str, Any]] = []
     total_ce_oi = 0.0
@@ -2162,6 +2162,11 @@ async def _build_free_option_chain_fallback(
                     "bid": round(max(0.05, pe_ltp - 0.25), 2),
                     "ask": round(pe_ltp + 0.25, 2),
                 },
+            "is_preview_estimated": not (
+                    bool(fo_ce and fo_ce.get("ltp", 0) > 0)
+                    and bool(fo_pe and fo_pe.get("ltp", 0) > 0)
+                ),
+                "source_mode": "EOD_PREVIEW",
             }
         )
 
