@@ -1667,7 +1667,7 @@ async def _bulk_load_nse_fo_bhavcopy(
 
         for url in nse_fo_urls:
             try:
-                resp = await client.get(url, headers=headers, timeout=12.0)    
+                resp = await client.get(url, headers=headers, timeout=4.0)    
                 if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
                     continue
                 with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
