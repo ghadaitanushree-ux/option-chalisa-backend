@@ -41,7 +41,8 @@ _BHAVCOPY_OHLC_CACHE: Dict[str, Tuple[Dict[str, Any], float]] = {}
 _BHAVCOPY_DOWNLOADED_DATES: Dict[str, float] = {}
 _BHAVCOPY_FETCH_LOCK = asyncio.Lock()
 _LAST_FREE_SPOT_CACHE: Dict[str, Tuple[float, str, float]] = {}
-
+_FO_BHAVCOPY_CACHE: Dict[Tuple[str, str, str, float], Dict[str, Any]] = {}
+_FO_BHAVCOPY_LOADED_DATES: Set[str] = set()
 
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 UPSTOX_BASE_URL = "https://api.upstox.com/v2"
