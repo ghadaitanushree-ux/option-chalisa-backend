@@ -1756,21 +1756,21 @@ async def _bulk_load_nse_fo_bhavcopy(
                         opt_type = opt_type or _normalize_fo_option_type(m.group(4))
                         raw_strike = raw_strike or m.group(5)
 
-                            if opt_type not in {"CE", "PE"}:
-                                continue
-                            if inst and inst not in {"IDO", "STO", "OPTIDX", "OPTSTK"}:
-                                continue
-                            if not sym or not raw_strike:
-                                continue
+                if opt_type not in {"CE", "PE"}:
+                    continue
+                if inst and inst not in {"IDO", "STO", "OPTIDX", "OPTSTK"}:
+                    continue
+                if not sym or not raw_strike:
+                    continue
 
-                            try:
-                                strike_val = float(raw_strike)
-                            except ValueError:
-                                continue
+                try:
+                    strike_val = float(raw_strike)
+                except ValueError:
+                    continue
 
-                            exp_norm = _normalize_fo_expiry(raw_exp)
-                            if not exp_norm:
-                                continue
+                exp_norm = _normalize_fo_expiry(raw_exp)
+                if not exp_norm:
+                    continue
 
                 close_raw = (
                     norm.get("CLOSE_PRIC")
