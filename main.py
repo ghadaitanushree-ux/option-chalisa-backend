@@ -1660,20 +1660,20 @@ async def _bulk_load_nse_fo_bhavcopy(
             continue
 
 date_iso = d.strftime("%Y-%m-%d")
-        dmy_short = d.strftime("%d%m%y")
-        dmy_upper = d.strftime("%d%b%Y").upper()
-        mon_upper = d.strftime("%b").upper()
-        yr_full = d.strftime("%Y")
+    dmy_short = d.strftime("%d%m%y")
+    dmy_upper = d.strftime("%d%b%Y").upper()
+    mon_upper = d.strftime("%b").upper()
+    yr_full = d.strftime("%Y")
 
-        nse_fo_urls = [
-            f"https://nsearchives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
-            f"https://archives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
-            f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_F0_0_0_0_{ymd}_F_0000.csv.zip",
-            f"https://archives.nseindia.com/content/historical/DERIVATIVES/{yr_full}/{mon_upper}/fo{dmy_upper}bhav.csv.zip",
-        ]
+    nse_fo_urls = [
+        f"https://nsearchives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
+        f"https://archives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
+        f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_F0_0_0_0_{ymd}_F_0000.csv.zip",
+        f"https://archives.nseindia.com/content/historical/DERIVATIVES/{yr_full}/{mon_upper}/fo{dmy_upper}bhav.csv.zip",
+    ]
 
-        loaded_for_date = False
-        for url in nse_fo_urls:
+    loaded_for_date = False
+    for url in nse_fo_urls:
             try:
                 resp = await client.get(url, headers=headers, timeout=15.0)
                 if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
