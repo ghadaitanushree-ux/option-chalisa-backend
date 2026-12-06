@@ -2045,10 +2045,10 @@ async def _build_free_option_chain_fallback(
                 "Accept": "*/*",
                 "Referer": "https://www.nseindia.com/",
             }
-        async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as nse_client:
-            await asyncio.wait_for(
-                _bulk_load_nse_fo_bhavcopy(nse_client, nse_hdrs, cand_dates),
-                timeout=8.0,
+            async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as nse_client:
+                await asyncio.wait_for(
+                    _bulk_load_nse_fo_bhavcopy(nse_client, nse_hdrs, cand_dates),
+                    timeout=8.0,
             )
 
         except Exception:
