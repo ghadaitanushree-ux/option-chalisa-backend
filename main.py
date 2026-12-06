@@ -1668,7 +1668,7 @@ async def _bulk_load_nse_fo_bhavcopy(
     nse_fo_urls = [
         f"https://nsearchives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
         f"https://archives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
-        f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_F0_0_0_0_{ymd}_F_0000.csv.zip",
+        f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{ymd}_F_0000.csv.zip",
         f"https://archives.nseindia.com/content/historical/DERIVATIVES/{yr_full}/{mon_upper}/fo{dmy_upper}bhav.csv.zip",
     ]
     
