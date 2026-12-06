@@ -1669,7 +1669,7 @@ async def _bulk_load_nse_fo_bhavcopy(
             try:
                 resp = await client.get(url, headers=headers, timeout=15.0)    
                 if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
-                print(f"[BHAVCOPY_SKIP] url={url} status={resp.status_code}")
+                    print(f"[BHAVCOPY_SKIP] url={url} status={resp.status_code}")
                     continue
                 with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
                     csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
