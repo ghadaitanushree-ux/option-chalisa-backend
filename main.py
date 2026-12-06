@@ -1788,8 +1788,8 @@ async def _bulk_load_nse_fo_bhavcopy(
                     break
 
             except Exception as exc:
-            print(f"[BHAVCOPY_ERR] url={url} err={exc}")
-            continue
+                print(f"[BHAVCOPY_ERR] url={url} err={exc}")
+                continue
 
             if loaded_for_date:
                 break
