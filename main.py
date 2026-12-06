@@ -1707,13 +1707,40 @@ async def _bulk_load_nse_fo_bhavcopy(
                                 or ""
                             ).upper()
 
-                            sym = (norm.get("TCKRSYMB") or norm.get("SYMBOL") or "").upper()
-                            inst = (norm.get("FININSTRM") or norm.get("INSTRUMENT") or "").upper()
-                            raw_exp = norm.get("XPRYDT") or norm.get("EXPIRY_DT") or norm.get("EXPIRY") or ""
-                            raw_strike = norm.get("STRKPRIC") or norm.get("STRIKE_PR") or norm.get("STRIKE") or ""
-                            opt_type = _normalize_fo_option_type(
-                                norm.get("OPTTYP") or norm.get("OPTION_TYP") or norm.get("OPTIONTYPE") or ""
-                            )
+                sym = (
+                    norm.get("TCKRSYMB")
+                    or norm.get("SYMBOL")
+                    or norm.get("TKR_SYMB")
+                    or norm.get("UNDERLYING")
+                    or ""
+                ).strip().upper()
+                inst = (
+                    norm.get("FININSTRM")
+                    or norm.get("INSTRUMENT")
+                    or norm.get("FIN_INSTRM_TP")
+                    or ""
+                ).strip().upper()
+                raw_exp = (
+                    norm.get("XPRYDT")
+                    or norm.get("EXPIRY_DT")
+                    or norm.get("EXPIRY")
+                    or norm.get("XPRY_DT")
+                    or ""
+                ).strip()
+                raw_strike = (
+                    norm.get("STRKPRIC")
+                    or norm.get("STRIKE_PR")
+                    or norm.get("STRIKE")
+                    or norm.get("STRK_PRIC")
+                    or ""
+                ).strip()
+                opt_type = _normalize_fo_option_type(
+                    norm.get("OPTTYP")
+                    or norm.get("OPTION_TYP")
+                    or norm.get("OPTIONTYPE")
+                    or norm.get("OPTN_TP")
+                    or ""
+                )
 
                             if contract_str and (not sym or not opt_type or not raw_strike):
                                 import re
