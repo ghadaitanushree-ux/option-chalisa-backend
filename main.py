@@ -1742,19 +1742,19 @@ async def _bulk_load_nse_fo_bhavcopy(
                     or ""
                 )
 
-                            if contract_str and (not sym or not opt_type or not raw_strike):
-                                import re
+                if contract_str and (not sym or not opt_type or not raw_strike):
+                    import re
 
-                                m = re.match(
-                                    r"^(OPTIDX|OPTSTK|FUTIDX|FUTSTK)([A-Z0-9&-]+?)(\d{2}-[A-Z]{3}-\d{4})(CE|PE|XX)([0-9]+(?:\.[0-9]+)?)$",
-                                    contract_str,
-                                )
-                                if m:
-                                    inst = inst or m.group(1)
-                                    sym = sym or m.group(2)
-                                    raw_exp = raw_exp or m.group(3)
-                                    opt_type = opt_type or _normalize_fo_option_type(m.group(4))
-                                    raw_strike = raw_strike or m.group(5)
+                    m = re.match(
+                        r"^(OPTIDX|OPTSTK|FUTIDX|FUTSTK)([A-Z0-9&-]+?)(\d{2}-[A-Z]{3}-\d{4})(CE|PE|XX)([0-9]+(?:\.[0-9]+)?)$",
+                        contract_str,
+                    )
+                    if m:
+                        inst = inst or m.group(1)
+                        sym = sym or m.group(2)
+                        raw_exp = raw_exp or m.group(3)
+                        opt_type = opt_type or _normalize_fo_option_type(m.group(4))
+                        raw_strike = raw_strike or m.group(5)
 
                             if opt_type not in {"CE", "PE"}:
                                 continue
