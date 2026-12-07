@@ -1788,18 +1788,18 @@ async def _bulk_load_nse_fo_bhavcopy(
                 )
                 
 
-                            ltp_val = None
-                            for p_raw in (close_raw, settle_raw):
-                                if p_raw:
-                                    try:
-                                        p_num = float(p_raw)
-                                        if p_num > 0:
-                                            ltp_val = p_num
-                                            break
-                                    except ValueError:
-                                        pass
-                            if ltp_val is None or ltp_val <= 0:
-                                continue
+                ltp_val = None
+                for p_raw in (close_raw, settle_raw):
+                    if p_raw:
+                        try:
+                            p_num = float(p_raw)
+                            if p_num > 0:
+                                ltp_val = p_num
+                                break
+                        except ValueError:
+                            pass
+                if ltp_val is None or ltp_val <= 0:
+                    continue
 
                             oi_raw = norm.get("OI_NO_CON") or norm.get("OPEN_INT") or norm.get("OPNINTRST") or "0"
                             try:
