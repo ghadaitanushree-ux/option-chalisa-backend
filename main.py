@@ -1819,24 +1819,22 @@ async def _bulk_load_nse_fo_bhavcopy(
                     "as_of": date_iso,
                 }
 
-                if len(_FO_BHAVCOPY_CACHE) > count_before:
-                    _FO_BHAVCOPY_LOADED_DATES.add(ymd)
-                    loaded_any = True
-                    loaded_for_date = True
-                    break
-
-            except Exception as exc:
+if len(_FO_BHAVCOPY_CACHE) > count_before:
+                            _FO_BHAVCOPY_LOADED_DATES.add(ymd)
+                            loaded_any = True
+                            loaded_for_date = True
+                            break
+           except Exception as exc:
                 print(f"[BHAVCOPY_ERR] url={url} err={exc}")
                 continue
 
-            if loaded_for_date:
-                break
+        if loaded_for_date:
+            break
 
-            if loaded_any:
-                break        
+        if loaded_any:
+            return loaded_any
 
     return loaded_any
-
 async def _fetch_bhavcopy_eod_bar(
     meta: Dict[str, Any], now_ist: Optional[datetime] = None
 ) -> Optional[Dict[str, Any]]:
