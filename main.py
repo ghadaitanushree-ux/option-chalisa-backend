@@ -1667,20 +1667,21 @@ async def _bulk_load_nse_fo_bhavcopy(
     yr_full = d.strftime("%Y")
     
     nse_fo_urls = [
-        f"https://nsearchives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
-        f"https://archives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
-        f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{ymd}_F_0000.csv.zip",
-        f"https://archives.nseindia.com/content/historical/DERIVATIVES/{yr_full}/{mon_upper}/fo{dmy_upper}bhav.csv.zip",
-    ]
-    
-    loaded_for_date = False
-    for url in nse_fo_urls:
+            f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{ymd}_F_0000.csv.zip",
+            f"https://archives.nseindia.com/content/historical/DERIVATIVES/{yr_full}/{mon_upper}/fo{dmy_upper}bhav.csv.zip",
+            f"https://nsearchives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
+            f"https://archives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
+        ]
+
+        loaded_for_date = False
+        for url in nse_fo_urls:
+            if loaded_for_date:
+                break
             try:
                 resp = await client.get(url, headers=headers, timeout=15.0)
                 if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
                     print(f"[BHAVCOPY_SKIP] url={url} status={resp.status_code}")
                     continue
-
                 with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
                     csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
                     if not csv_names:
