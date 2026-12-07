@@ -43,6 +43,10 @@ _BHAVCOPY_FETCH_LOCK = asyncio.Lock()
 _LAST_FREE_SPOT_CACHE: Dict[str, Tuple[float, str, float]] = {}
 _FO_BHAVCOPY_CACHE: Dict[Tuple[str, str, str, float], Dict[str, Any]] = {}
 _FO_BHAVCOPY_LOADED_DATES: Set[str] = set()
+_FO_BHAVCOPY_ACTIVE_DATE: Optional[str] = None
+_FO_BHAVCOPY_LAST_CHECK_MONO: float = 0.0
+_FO_BHAVCOPY_RECHECK_INTERVAL_SEC: float = 180.0
+_FO_BHAVCOPY_LOCK = asyncio.Lock()
 
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 UPSTOX_BASE_URL = "https://api.upstox.com/v2"
@@ -77,9 +81,9 @@ app.add_middleware(
 )
 async def _preload_bhavcopy_on_startup() -> None:
     try:
-        if not _FO_BHAVCOPY_CACHE:
-            now_local = datetime.now(IST) if "IST" in globals() else datetime.now()
-            cand_dates = [now_local.date() - timedelta(days=i) for i in range(10)]
+        now_local = datetime.now(IST) if "IST" in globals() else datetime.now()
+        if not _FO_BHAVCOPY_CACHE or _is_fo_bhavcopy_stale(now_local):
+            cand_dates = _fo_bhavcopy_candidate_dates(now_local)
             nse_hdrs = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 "Accept": "*/*",
@@ -87,7 +91,7 @@ async def _preload_bhavcopy_on_startup() -> None:
                 "Referer": "https://www.nseindia.com/",
             }
             async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as nse_client:
-                            await _bulk_load_nse_fo_bhavcopy(nse_client, nse_hdrs, cand_dates)
+                await _bulk_load_nse_fo_bhavcopy(nse_client, nse_hdrs, cand_dates)
     except Exception:
         pass
 
@@ -1592,16 +1596,58 @@ async def _bulk_load_bse_bhavcopy(
     return loaded_any
 
 
+def _expected_latest_fo_bhavcopy_date(now_ist: Optional[datetime] = None) -> str:
+    current = now_ist or datetime.now(IST)
+    if current.weekday() < 5 and current.time() >= dt_time(18, 30):
+        return current.date().strftime("%Y-%m-%d")
+    d = current.date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
+def _is_fo_bhavcopy_stale(now_ist: Optional[datetime] = None) -> bool:
+    if not _FO_BHAVCOPY_CACHE or not _FO_BHAVCOPY_ACTIVE_DATE:
+        return True
+    return _FO_BHAVCOPY_ACTIVE_DATE < _expected_latest_fo_bhavcopy_date(now_ist)
+
+
+def _fo_bhavcopy_candidate_dates(now_ist: Optional[datetime] = None) -> List[Any]:
+    current = now_ist or datetime.now(IST)
+    today = current.date()
+    return [today - timedelta(days=i) for i in range(10)]
+
+
 async def _ensure_bhavcopy_loaded(now_ist: Optional[datetime] = None) -> None:
     current = now_ist or datetime.now(IST)
     day_bucket = current.strftime("%Y-%m-%d-%H")
     last_loaded = _BHAVCOPY_DOWNLOADED_DATES.get(day_bucket)
-    if last_loaded and (time.monotonic() - last_loaded) < 1800:
+    bucket_fresh = bool(last_loaded and (time.monotonic() - last_loaded) < 1800)
+    fo_stale = _is_fo_bhavcopy_stale(current)
+    recheck_due = (
+        not _FO_BHAVCOPY_CACHE
+        or (
+            fo_stale
+            and (time.monotonic() - _FO_BHAVCOPY_LAST_CHECK_MONO)
+            >= _FO_BHAVCOPY_RECHECK_INTERVAL_SEC
+        )
+    )
+    if bucket_fresh and not recheck_due:
         return
 
     async with _BHAVCOPY_FETCH_LOCK:
         last_loaded = _BHAVCOPY_DOWNLOADED_DATES.get(day_bucket)
-        if last_loaded and (time.monotonic() - last_loaded) < 1800:
+        bucket_fresh = bool(last_loaded and (time.monotonic() - last_loaded) < 1800)
+        fo_stale = _is_fo_bhavcopy_stale(current)
+        recheck_due = (
+            not _FO_BHAVCOPY_CACHE
+            or (
+                fo_stale
+                and (time.monotonic() - _FO_BHAVCOPY_LAST_CHECK_MONO)
+                >= _FO_BHAVCOPY_RECHECK_INTERVAL_SEC
+            )
+        )
+        if bucket_fresh and not recheck_due:
             return
 
         client = await get_http_client()
@@ -1613,15 +1659,19 @@ async def _ensure_bhavcopy_loaded(now_ist: Optional[datetime] = None) -> None:
             "Accept": "*/*",
             "Referer": "https://www.nseindia.com/",
         }
-        cand_dates = _bhavcopy_candidate_dates(current)
-        await asyncio.gather(
-            _bulk_load_nse_index_bhavcopy(client, nse_headers, cand_dates),
-            _bulk_load_nse_cm_bhavcopy(client, nse_headers, cand_dates),
-            _bulk_load_nse_fo_bhavcopy(client, nse_headers, cand_dates),
-            _bulk_load_bse_bhavcopy(client, cand_dates),
-            return_exceptions=True,
-        )
-        _BHAVCOPY_DOWNLOADED_DATES[day_bucket] = time.monotonic()
+        fo_cand_dates = _fo_bhavcopy_candidate_dates(current)
+        if not bucket_fresh:
+            cand_dates = _bhavcopy_candidate_dates(current)
+            await asyncio.gather(
+                _bulk_load_nse_index_bhavcopy(client, nse_headers, cand_dates),
+                _bulk_load_nse_cm_bhavcopy(client, nse_headers, cand_dates),
+                _bulk_load_nse_fo_bhavcopy(client, nse_headers, fo_cand_dates),
+                _bulk_load_bse_bhavcopy(client, cand_dates),
+                return_exceptions=True,
+            )
+            _BHAVCOPY_DOWNLOADED_DATES[day_bucket] = time.monotonic()
+        elif recheck_due:
+            await _bulk_load_nse_fo_bhavcopy(client, nse_headers, fo_cand_dates)
 
 
 
@@ -1653,298 +1703,338 @@ async def _bulk_load_nse_fo_bhavcopy(
 ) -> bool:
     import zipfile
 
-    loaded_any = False
-    nse_headers = dict(headers or {})
-    nse_headers.setdefault(
-        "User-Agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    )
-    nse_headers.setdefault("Accept", "*/*")
-    nse_headers.setdefault("Accept-Language", "en-US,en;q=0.9")
-    nse_headers["Referer"] = "https://www.nseindia.com/all-reports-derivatives"
+    global _FO_BHAVCOPY_ACTIVE_DATE, _FO_BHAVCOPY_LAST_CHECK_MONO
 
-    cand_diag = [
-        d.strftime("%Y-%m-%d(%a)") if hasattr(d, "strftime") else str(d)
-        for d in (candidate_dates or [])
-    ]
-    print(
-        f"[BHAVCOPY_DIAG] start candidates={cand_diag} "
-        f"cache_size={len(_FO_BHAVCOPY_CACHE)} loaded_dates={sorted(_FO_BHAVCOPY_LOADED_DATES)}"
-    )
-
-    try:
-        warmup_resp = await client.get(
-            "https://www.nseindia.com/all-reports-derivatives",
-            headers=nse_headers,
-            follow_redirects=True,
-            timeout=10.0,
+    async with _FO_BHAVCOPY_LOCK:
+        _FO_BHAVCOPY_LAST_CHECK_MONO = time.monotonic()
+        loaded_any = bool(_FO_BHAVCOPY_CACHE)
+        nse_headers = dict(headers or {})
+        nse_headers.setdefault(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         )
+        nse_headers.setdefault("Accept", "*/*")
+        nse_headers.setdefault("Accept-Language", "en-US,en;q=0.9")
+        nse_headers["Referer"] = "https://www.nseindia.com/all-reports-derivatives"
+
+        sortable_dates: List[Tuple[str, Any]] = []
+        for raw_d in (candidate_dates or []):
+            if hasattr(raw_d, "strftime"):
+                sortable_dates.append((raw_d.strftime("%Y%m%d"), raw_d))
+        if not sortable_dates:
+            for raw_d in _fo_bhavcopy_candidate_dates():
+                sortable_dates.append((raw_d.strftime("%Y%m%d"), raw_d))
+        sortable_dates.sort(key=lambda item: item[0], reverse=True)
+
+        ordered_dates: List[Any] = []
+        seen_ymd: Set[str] = set()
+        for ymd_key, d_obj in sortable_dates:
+            if ymd_key not in seen_ymd:
+                seen_ymd.add(ymd_key)
+                ordered_dates.append(d_obj)
+
+        cand_diag = [
+            d.strftime("%Y-%m-%d(%a)") if hasattr(d, "strftime") else str(d)
+            for d in ordered_dates
+        ]
         print(
-            f"[BHAVCOPY_DIAG] warmup url=https://www.nseindia.com/all-reports-derivatives "
-            f"status={warmup_resp.status_code} cookies={len(client.cookies)}"
+            f"[BHAVCOPY_DIAG] start candidates={cand_diag} "
+            f"expected_date={_expected_latest_fo_bhavcopy_date()} "
+            f"active_date={_FO_BHAVCOPY_ACTIVE_DATE} "
+            f"cache_size={len(_FO_BHAVCOPY_CACHE)} loaded_dates={sorted(_FO_BHAVCOPY_LOADED_DATES)}"
         )
-    except Exception as exc:
-        print(f"[BHAVCOPY_DIAG] warmup_err={exc}")
 
-    archives_param = json.dumps(
-        [
-            {
-                "name": "F&O - Bhavcopy (fo.zip)",
-                "type": "archives",
-                "category": "derivatives",
-                "section": "equity",
-            }
-        ],
-        separators=(",", ":"),
-    )
-
-    for d in candidate_dates:
-        if hasattr(d, "weekday") and d.weekday() >= 5:
-            print(f"[BHAVCOPY_DIAG] skip_weekend date={d.strftime('%Y-%m-%d(%a)')}")
-            continue
-
-        ymd = d.strftime("%Y%m%d")
-        if ymd in _FO_BHAVCOPY_LOADED_DATES:
-            print(
-                f"[BHAVCOPY_DIAG] already_loaded date={d.strftime('%Y-%m-%d')} "
-                f"cache_size={len(_FO_BHAVCOPY_CACHE)}"
-            )
-            loaded_any = True
-            continue
-
-        date_iso = d.strftime("%Y-%m-%d")
-        date_nse = d.strftime("%d-%b-%Y")
-        params = {
-            "archives": archives_param,
-            "date": date_nse,
-            "type": "equity",
-            "mode": "single",
-        }
-
-        loaded_for_date = False
         try:
-            resp = await client.get(
-                "https://www.nseindia.com/api/reports",
-                params=params,
+            warmup_resp = await client.get(
+                "https://www.nseindia.com/all-reports-derivatives",
                 headers=nse_headers,
                 follow_redirects=True,
-                timeout=15.0,
+                timeout=10.0,
             )
-            ctype = resp.headers.get("content-type", "")
-            first_20 = repr(resp.content[:20]) if resp.content else "b''"
             print(
-                f"[BHAVCOPY_DIAG] api_reports date={date_nse} status={resp.status_code} "
-                f"content_type={ctype!r} bytes={len(resp.content or b'')} first20={first_20}"
+                f"[BHAVCOPY_DIAG] warmup url=https://www.nseindia.com/all-reports-derivatives "
+                f"status={warmup_resp.status_code} cookies={len(client.cookies)}"
             )
-            if (
-                resp.status_code != 200
-                or not resp.content
-                or not resp.content.startswith(b"PK")
-            ):
+        except Exception as exc:
+            print(f"[BHAVCOPY_DIAG] warmup_err={exc}")
+
+        archives_param = json.dumps(
+            [
+                {
+                    "name": "F&O - Bhavcopy (fo.zip)",
+                    "type": "archives",
+                    "category": "derivatives",
+                    "section": "equity",
+                }
+            ],
+            separators=(",", ":"),
+        )
+
+        for d in ordered_dates:
+            if hasattr(d, "weekday") and d.weekday() >= 5:
+                print(f"[BHAVCOPY_DIAG] skip_weekend date={d.strftime('%Y-%m-%d(%a)')}")
                 continue
 
-            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-                csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
-                if not csv_names:
-                    print(f"[BHAVCOPY_DIAG] zip_no_csv date={date_nse} files={zf.namelist()[:10]}")
-                    continue
-                op_names = [
-                    n for n in csv_names if os.path.basename(n).lower().startswith("op")
-                ]
-                fo_names = [
-                    n for n in csv_names if os.path.basename(n).lower().startswith("fo")
-                ]
-                other_names = [
-                    n for n in csv_names if n not in op_names and n not in fo_names
-                ]
-                target_csvs = fo_names + other_names + op_names
-                count_before = len(_FO_BHAVCOPY_CACHE)
-                parsed_rows_for_date = 0
-                op_rows_for_date = 0
-                fo_rows_for_date = 0
-                for csv_name in target_csvs:
-                    csv_parsed = 0
-                    raw_text = zf.read(csv_name).decode("utf-8", errors="ignore")
-                    reader = csv.DictReader(io.StringIO(raw_text))
-                    for row in reader:
-                        norm = {
-                            (k or "").strip().upper(): ((v or "").strip() if v is not None else "")
-                            for k, v in row.items()
-                            if k is not None
-                        }
+            ymd = d.strftime("%Y%m%d")
+            date_iso = d.strftime("%Y-%m-%d")
+            date_nse = d.strftime("%d-%b-%Y")
 
-                        contract_str = (
-                            norm.get("CONTRACT_D")
-                            or norm.get("CONTRACT_DESC")
-                            or norm.get("CONTRACT")
-                            or ""
-                        ).upper()
-
-                        sym = (
-                            norm.get("TCKRSYMB")
-                            or norm.get("SYMBOL")
-                            or norm.get("TKR_SYMB")
-                            or norm.get("UNDERLYING")
-                            or ""
-                        ).strip().upper()
-                        inst = (
-                            norm.get("FININSTRM")
-                            or norm.get("INSTRUMENT")
-                            or norm.get("FIN_INSTRM_TP")
-                            or ""
-                        ).strip().upper()
-                        raw_exp = (
-                            norm.get("XPRYDT")
-                            or norm.get("EXPIRY_DT")
-                            or norm.get("EXPIRY")
-                            or norm.get("XPRY_DT")
-                            or ""
-                        ).strip()
-                        raw_strike = (
-                            norm.get("STRKPRIC")
-                            or norm.get("STRIKE_PR")
-                            or norm.get("STRIKE")
-                            or norm.get("STRK_PRIC")
-                            or ""
-                        ).strip()
-                        opt_type = _normalize_fo_option_type(
-                            norm.get("OPTTYP")
-                            or norm.get("OPTION_TYP")
-                            or norm.get("OPTIONTYPE")
-                            or norm.get("OPTN_TP")
-                            or ""
-                        )
-
-                        if contract_str and (not sym or not opt_type or not raw_strike):
-                            m = re.match(
-                                r"^(OPTIDX|OPTSTK|FUTIDX|FUTSTK)\s*([A-Z0-9&-]+?)\s*(\d{2}-?[A-Z]{3}-?\d{4})\s*(CE|PE|XX)\s*([0-9]+(?:\.[0-9]+)?)$",
-                                contract_str,
-                            )
-                            if m:
-                                inst = inst or m.group(1)
-                                sym = sym or m.group(2)
-                                raw_exp = raw_exp or m.group(3)
-                                opt_type = opt_type or _normalize_fo_option_type(m.group(4))
-                                raw_strike = raw_strike or m.group(5)
-
-                        if opt_type not in {"CE", "PE"}:
-                            continue
-                        if inst and inst not in {"IDO", "STO", "OPTIDX", "OPTSTK"}:
-                            continue
-                        if not sym or not raw_strike:
-                            continue
-
-                        try:
-                            strike_val = float(raw_strike)
-                        except ValueError:
-                            continue
-
-                        exp_norm = _normalize_fo_expiry(raw_exp)
-                        if not exp_norm:
-                            continue
-
-                        close_raw = (
-                            norm.get("CLOSE_PRIC")
-                            or norm.get("CLSPRIC")
-                            or norm.get("CLS_PRIC")
-                            or norm.get("CLOSE")
-                            or ""
-                        )
-                        settle_raw = (
-                            norm.get("SETTLEMENT")
-                            or norm.get("SETTL_PR")
-                            or norm.get("STTLMNTPRIC")
-                            or norm.get("STTLM_PRIC")
-                            or ""
-                        )
-                        ltp_raw = (
-                            norm.get("LTP")
-                            or norm.get("LAST_PRIC")
-                            or norm.get("LAST_PRICE")
-                            or norm.get("LAST")
-                            or norm.get("LASTP")
-                            or ""
-                        )
-
-                        ltp_val = None
-                        for p_raw in (close_raw, settle_raw, ltp_raw):
-                            if p_raw:
-                                try:
-                                    p_num = float(p_raw)
-                                    if p_num > 0:
-                                        ltp_val = p_num
-                                        break
-                                except ValueError:
-                                    pass
-                        if ltp_val is None or ltp_val <= 0:
-                            continue
-
-                        oi_raw = norm.get("OI_NO_CON") or norm.get("OPEN_INT") or norm.get("OPNINTRST") or "0"
-                        try:
-                            oi_val = float(oi_raw)
-                        except ValueError:
-                            oi_val = 0.0
-
-                        vol_raw = (
-                            norm.get("TTLTRDVOL")
-                            or norm.get("TRD_NO_CON")
-                            or norm.get("VAL_INLAKH")
-                            or norm.get("CONTRACTS")
-                            or "0"
-                        )
-                        try:
-                            vol_val = int(float(vol_raw))
-                        except ValueError:
-                            vol_val = 0
-
-                        key = (sym, exp_norm, opt_type, strike_val)
-                        _FO_BHAVCOPY_CACHE[key] = {
-                            "ltp": round(float(ltp_val), 2),
-                            "oi": oi_val,
-                            "volume": vol_val,
-                            "as_of": date_iso,
-                        }
-                        parsed_rows_for_date += 1
-                        csv_parsed += 1
-
-                    base_lower = os.path.basename(csv_name).lower()
-                    if base_lower.startswith("op"):
-                        op_rows_for_date += csv_parsed
-                    elif base_lower.startswith("fo"):
-                        fo_rows_for_date += csv_parsed
+            if _FO_BHAVCOPY_ACTIVE_DATE and _FO_BHAVCOPY_CACHE:
+                if date_iso == _FO_BHAVCOPY_ACTIVE_DATE and ymd in _FO_BHAVCOPY_LOADED_DATES:
                     print(
-                        f"[BHAVCOPY_DIAG] csv_parsed date={date_nse} file={csv_name} "
-                        f"rows={csv_parsed} cache_size={len(_FO_BHAVCOPY_CACHE)}"
+                        f"[BHAVCOPY_DIAG] already_loaded date={date_iso} "
+                        f"active_date={_FO_BHAVCOPY_ACTIVE_DATE} cache_size={len(_FO_BHAVCOPY_CACHE)}"
                     )
-
-                print(
-                    f"[BHAVCOPY_DIAG] date_summary date={date_nse} op_rows={op_rows_for_date} "
-                    f"fo_rows={fo_rows_for_date} total_parsed={parsed_rows_for_date} "
-                    f"cache_size={len(_FO_BHAVCOPY_CACHE)}"
-                )
-                if parsed_rows_for_date > 0 or len(_FO_BHAVCOPY_CACHE) > count_before:
-                    _FO_BHAVCOPY_LOADED_DATES.add(ymd)
+                    print(
+                        f"[BHAVCOPY_ACTIVE] loaded_date={_FO_BHAVCOPY_ACTIVE_DATE} "
+                        f"entries={len(_FO_BHAVCOPY_CACHE)}"
+                    )
                     loaded_any = True
-                    loaded_for_date = True
-        except Exception as exc:
-            print(f"[BHAVCOPY_DIAG] api_reports_err date={date_nse} err={exc}")
-            continue
+                    break
+                if date_iso < _FO_BHAVCOPY_ACTIVE_DATE:
+                    print(
+                        f"[BHAVCOPY_DIAG] skip_older_than_active date={date_iso} "
+                        f"active_date={_FO_BHAVCOPY_ACTIVE_DATE} cache_size={len(_FO_BHAVCOPY_CACHE)}"
+                    )
+                    print(
+                        f"[BHAVCOPY_ACTIVE] loaded_date={_FO_BHAVCOPY_ACTIVE_DATE} "
+                        f"entries={len(_FO_BHAVCOPY_CACHE)}"
+                    )
+                    loaded_any = True
+                    break
 
-        if loaded_for_date:
-            break
+            params = {
+                "archives": archives_param,
+                "date": date_nse,
+                "type": "equity",
+                "mode": "single",
+            }
 
-        if loaded_any:
-            print(
-                f"[BHAVCOPY_DIAG] done loaded_any={loaded_any} "
-                f"cache_size={len(_FO_BHAVCOPY_CACHE)} loaded_dates={sorted(_FO_BHAVCOPY_LOADED_DATES)}"
-            )
-            return loaded_any
+            try:
+                resp = await client.get(
+                    "https://www.nseindia.com/api/reports",
+                    params=params,
+                    headers=nse_headers,
+                    follow_redirects=True,
+                    timeout=15.0,
+                )
+                ctype = resp.headers.get("content-type", "")
+                first_20 = repr(resp.content[:20]) if resp.content else "b''"
+                print(
+                    f"[BHAVCOPY_DIAG] api_reports date={date_nse} status={resp.status_code} "
+                    f"content_type={ctype!r} bytes={len(resp.content or b'')} first20={first_20}"
+                )
+                if (
+                    resp.status_code != 200
+                    or not resp.content
+                    or not resp.content.startswith(b"PK")
+                ):
+                    continue
 
-    print(
-        f"[BHAVCOPY_DIAG] done loaded_any={loaded_any} "
-        f"cache_size={len(_FO_BHAVCOPY_CACHE)} loaded_dates={sorted(_FO_BHAVCOPY_LOADED_DATES)}"
-    )
-    return loaded_any
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+                    if not csv_names:
+                        print(f"[BHAVCOPY_DIAG] zip_no_csv date={date_nse} files={zf.namelist()[:10]}")
+                        continue
+                    op_names = [
+                        n for n in csv_names if os.path.basename(n).lower().startswith("op")
+                    ]
+                    fo_names = [
+                        n for n in csv_names if os.path.basename(n).lower().startswith("fo")
+                    ]
+                    other_names = [
+                        n for n in csv_names if n not in op_names and n not in fo_names
+                    ]
+                    target_csvs = fo_names + other_names + op_names
+                    parsed_entries: Dict[Tuple[str, str, str, float], Dict[str, Any]] = {}
+                    parsed_rows_for_date = 0
+                    op_rows_for_date = 0
+                    fo_rows_for_date = 0
+                    for csv_name in target_csvs:
+                        csv_parsed = 0
+                        raw_text = zf.read(csv_name).decode("utf-8", errors="ignore")
+                        reader = csv.DictReader(io.StringIO(raw_text))
+                        for row in reader:
+                            norm = {
+                                (k or "").strip().upper(): ((v or "").strip() if v is not None else "")
+                                for k, v in row.items()
+                                if k is not None
+                            }
+
+                            contract_str = (
+                                norm.get("CONTRACT_D")
+                                or norm.get("CONTRACT_DESC")
+                                or norm.get("CONTRACT")
+                                or ""
+                            ).upper()
+
+                            sym = (
+                                norm.get("TCKRSYMB")
+                                or norm.get("SYMBOL")
+                                or norm.get("TKR_SYMB")
+                                or norm.get("UNDERLYING")
+                                or ""
+                            ).strip().upper()
+                            inst = (
+                                norm.get("FININSTRM")
+                                or norm.get("INSTRUMENT")
+                                or norm.get("FIN_INSTRM_TP")
+                                or ""
+                            ).strip().upper()
+                            raw_exp = (
+                                norm.get("XPRYDT")
+                                or norm.get("EXPIRY_DT")
+                                or norm.get("EXPIRY")
+                                or norm.get("XPRY_DT")
+                                or ""
+                            ).strip()
+                            raw_strike = (
+                                norm.get("STRKPRIC")
+                                or norm.get("STRIKE_PR")
+                                or norm.get("STRIKE")
+                                or norm.get("STRK_PRIC")
+                                or ""
+                            ).strip()
+                            opt_type = _normalize_fo_option_type(
+                                norm.get("OPTTYP")
+                                or norm.get("OPTION_TYP")
+                                or norm.get("OPTIONTYPE")
+                                or norm.get("OPTN_TP")
+                                or ""
+                            )
+
+                            if contract_str and (not sym or not opt_type or not raw_strike):
+                                m = re.match(
+                                    r"^(OPTIDX|OPTSTK|FUTIDX|FUTSTK)\s*([A-Z0-9&-]+?)\s*(\d{2}-?[A-Z]{3}-?\d{4})\s*(CE|PE|XX)\s*([0-9]+(?:\.[0-9]+)?)$",
+                                    contract_str,
+                                )
+                                if m:
+                                    inst = inst or m.group(1)
+                                    sym = sym or m.group(2)
+                                    raw_exp = raw_exp or m.group(3)
+                                    opt_type = opt_type or _normalize_fo_option_type(m.group(4))
+                                    raw_strike = raw_strike or m.group(5)
+
+                            if opt_type not in {"CE", "PE"}:
+                                continue
+                            if inst and inst not in {"IDO", "STO", "OPTIDX", "OPTSTK"}:
+                                continue
+                            if not sym or not raw_strike:
+                                continue
+
+                            try:
+                                strike_val = float(raw_strike)
+                            except ValueError:
+                                continue
+
+                            exp_norm = _normalize_fo_expiry(raw_exp)
+                            if not exp_norm:
+                                continue
+
+                            close_raw = (
+                                norm.get("CLOSE_PRIC")
+                                or norm.get("CLSPRIC")
+                                or norm.get("CLS_PRIC")
+                                or norm.get("CLOSE")
+                                or ""
+                            )
+                            settle_raw = (
+                                norm.get("SETTLEMENT")
+                                or norm.get("SETTL_PR")
+                                or norm.get("STTLMNTPRIC")
+                                or norm.get("STTLM_PRIC")
+                                or ""
+                            )
+                            ltp_raw = (
+                                norm.get("LTP")
+                                or norm.get("LAST_PRIC")
+                                or norm.get("LAST_PRICE")
+                                or norm.get("LAST")
+                                or norm.get("LASTP")
+                                or ""
+                            )
+
+                            ltp_val = None
+                            for p_raw in (close_raw, settle_raw, ltp_raw):
+                                if p_raw:
+                                    try:
+                                        p_num = float(p_raw)
+                                        if p_num > 0:
+                                            ltp_val = p_num
+                                            break
+                                    except ValueError:
+                                        pass
+                            if ltp_val is None or ltp_val <= 0:
+                                continue
+
+                            oi_raw = norm.get("OI_NO_CON") or norm.get("OPEN_INT") or norm.get("OPNINTRST") or "0"
+                            try:
+                                oi_val = float(oi_raw)
+                            except ValueError:
+                                oi_val = 0.0
+
+                            vol_raw = (
+                                norm.get("TTLTRDVOL")
+                                or norm.get("TRD_NO_CON")
+                                or norm.get("VAL_INLAKH")
+                                or norm.get("CONTRACTS")
+                                or "0"
+                            )
+                            try:
+                                vol_val = int(float(vol_raw))
+                            except ValueError:
+                                vol_val = 0
+
+                            key = (sym, exp_norm, opt_type, strike_val)
+                            parsed_entries[key] = {
+                                "ltp": round(float(ltp_val), 2),
+                                "oi": oi_val,
+                                "volume": vol_val,
+                                "as_of": date_iso,
+                            }
+                            parsed_rows_for_date += 1
+                            csv_parsed += 1
+
+                        base_lower = os.path.basename(csv_name).lower()
+                        if base_lower.startswith("op"):
+                            op_rows_for_date += csv_parsed
+                        elif base_lower.startswith("fo"):
+                            fo_rows_for_date += csv_parsed
+                        print(
+                            f"[BHAVCOPY_DIAG] csv_parsed date={date_nse} file={csv_name} "
+                            f"rows={csv_parsed} parsed_unique={len(parsed_entries)}"
+                        )
+
+                    print(
+                        f"[BHAVCOPY_DIAG] date_summary date={date_nse} op_rows={op_rows_for_date} "
+                        f"fo_rows={fo_rows_for_date} total_parsed={parsed_rows_for_date} "
+                        f"parsed_unique={len(parsed_entries)}"
+                    )
+                    if parsed_entries and (
+                        _FO_BHAVCOPY_ACTIVE_DATE is None
+                        or date_iso >= _FO_BHAVCOPY_ACTIVE_DATE
+                        or not _FO_BHAVCOPY_CACHE
+                    ):
+                        _FO_BHAVCOPY_CACHE.clear()
+                        _FO_BHAVCOPY_CACHE.update(parsed_entries)
+                        _FO_BHAVCOPY_ACTIVE_DATE = date_iso
+                        _FO_BHAVCOPY_LOADED_DATES.clear()
+                        _FO_BHAVCOPY_LOADED_DATES.add(ymd)
+                        loaded_any = True
+                        print(
+                            f"[BHAVCOPY_ACTIVE] loaded_date={_FO_BHAVCOPY_ACTIVE_DATE} "
+                            f"entries={len(_FO_BHAVCOPY_CACHE)}"
+                        )
+                        break
+            except Exception as exc:
+                print(f"[BHAVCOPY_DIAG] api_reports_err date={date_nse} err={exc}")
+                continue
+
+        print(
+            f"[BHAVCOPY_DIAG] done loaded_any={loaded_any} active_date={_FO_BHAVCOPY_ACTIVE_DATE} "
+            f"cache_size={len(_FO_BHAVCOPY_CACHE)} loaded_dates={sorted(_FO_BHAVCOPY_LOADED_DATES)}"
+        )
+        return loaded_any
 async def _fetch_bhavcopy_eod_bar(
     meta: Dict[str, Any], now_ist: Optional[datetime] = None
 ) -> Optional[Dict[str, Any]]:
@@ -2247,9 +2337,13 @@ async def _build_free_option_chain_fallback(
             step = 20.0
         else:
             step = 50.0
-    if not _FO_BHAVCOPY_CACHE:
+    fo_stale = _is_fo_bhavcopy_stale(now_ist)
+    recheck_due = (
+        time.monotonic() - _FO_BHAVCOPY_LAST_CHECK_MONO
+    ) >= _FO_BHAVCOPY_RECHECK_INTERVAL_SEC
+    if not _FO_BHAVCOPY_CACHE or (fo_stale and recheck_due):
         try:
-            cand_dates = [now_ist.date() - timedelta(days=i) for i in range(7)]
+            cand_dates = _fo_bhavcopy_candidate_dates(now_ist)
             nse_hdrs = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
                 "Accept": "*/*",
@@ -2439,8 +2533,9 @@ async def _build_free_option_chain_fallback(
     print(
         f"[OC_MATCH_DIAG] req_symbol={symbol!r} norm_symbol={sym_upper!r} "
         f"req_expiry={expiry!r} chosen_expiry={chosen_expiry!r} exp_norm={exp_norm!r} "
-        f"cache_size={len(_FO_BHAVCOPY_CACHE)} sym_expiries={sym_expiries} "
-        f"sym_sample_keys={sym_sample_keys} global_sample_keys={global_sample_keys} "
+        f"bhavcopy_date={_FO_BHAVCOPY_ACTIVE_DATE!r} cache_size={len(_FO_BHAVCOPY_CACHE)} "
+        f"sym_expiries={sym_expiries} sym_sample_keys={sym_sample_keys} "
+        f"global_sample_keys={global_sample_keys} "
         f"ce_bhav={ce_bhav_hits} ce_synth={ce_synth_hits} "
         f"pe_bhav={pe_bhav_hits} pe_synth={pe_synth_hits}"
     )
@@ -2475,6 +2570,7 @@ async def _build_free_option_chain_fallback(
         "lot_size": meta["lot_size"],
         "strike_step": meta["strike_step"],
         "pcr": pcr,
+        "bhavcopy_date": _FO_BHAVCOPY_ACTIVE_DATE,
         "market_open": is_market_open(now_ist),
         "timestamp": now_ist.isoformat(),
         "rows": rows,
