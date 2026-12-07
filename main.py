@@ -1663,15 +1663,28 @@ async def _bulk_load_nse_fo_bhavcopy(
     nse_headers.setdefault("Accept-Language", "en-US,en;q=0.9")
     nse_headers["Referer"] = "https://www.nseindia.com/all-reports-derivatives"
 
+    cand_diag = [
+        d.strftime("%Y-%m-%d(%a)") if hasattr(d, "strftime") else str(d)
+        for d in (candidate_dates or [])
+    ]
+    print(
+        f"[BHAVCOPY_DIAG] start candidates={cand_diag} "
+        f"cache_size={len(_FO_BHAVCOPY_CACHE)} loaded_dates={sorted(_FO_BHAVCOPY_LOADED_DATES)}"
+    )
+
     try:
-        await client.get(
+        warmup_resp = await client.get(
             "https://www.nseindia.com/all-reports-derivatives",
             headers=nse_headers,
             follow_redirects=True,
             timeout=10.0,
         )
+        print(
+            f"[BHAVCOPY_DIAG] warmup url=https://www.nseindia.com/all-reports-derivatives "
+            f"status={warmup_resp.status_code} cookies={len(client.cookies)}"
+        )
     except Exception as exc:
-        print(f"[BHAVCOPY_WARMUP_WARN] err={exc}")
+        print(f"[BHAVCOPY_DIAG] warmup_err={exc}")
 
     archives_param = json.dumps(
         [
@@ -1687,10 +1700,15 @@ async def _bulk_load_nse_fo_bhavcopy(
 
     for d in candidate_dates:
         if hasattr(d, "weekday") and d.weekday() >= 5:
+            print(f"[BHAVCOPY_DIAG] skip_weekend date={d.strftime('%Y-%m-%d(%a)')}")
             continue
 
         ymd = d.strftime("%Y%m%d")
         if ymd in _FO_BHAVCOPY_LOADED_DATES:
+            print(
+                f"[BHAVCOPY_DIAG] already_loaded date={d.strftime('%Y-%m-%d')} "
+                f"cache_size={len(_FO_BHAVCOPY_CACHE)}"
+            )
             loaded_any = True
             continue
 
@@ -1712,19 +1730,23 @@ async def _bulk_load_nse_fo_bhavcopy(
                 follow_redirects=True,
                 timeout=15.0,
             )
+            ctype = resp.headers.get("content-type", "")
+            first_20 = repr(resp.content[:20]) if resp.content else "b''"
+            print(
+                f"[BHAVCOPY_DIAG] api_reports date={date_nse} status={resp.status_code} "
+                f"content_type={ctype!r} bytes={len(resp.content or b'')} first20={first_20}"
+            )
             if (
                 resp.status_code != 200
                 or not resp.content
                 or not resp.content.startswith(b"PK")
             ):
-                print(
-                    f"[BHAVCOPY_SKIP] date={date_nse} status={resp.status_code} pk={bool(resp.content and resp.content.startswith(b'PK'))}"
-                )
                 continue
 
             with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
                 csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
                 if not csv_names:
+                    print(f"[BHAVCOPY_DIAG] zip_no_csv date={date_nse} files={zf.namelist()[:10]}")
                     continue
                 op_names = [
                     n for n in csv_names if os.path.basename(n).lower().startswith("op")
@@ -1738,7 +1760,10 @@ async def _bulk_load_nse_fo_bhavcopy(
                 target_csvs = fo_names + other_names + op_names
                 count_before = len(_FO_BHAVCOPY_CACHE)
                 parsed_rows_for_date = 0
+                op_rows_for_date = 0
+                fo_rows_for_date = 0
                 for csv_name in target_csvs:
+                    csv_parsed = 0
                     raw_text = zf.read(csv_name).decode("utf-8", errors="ignore")
                     reader = csv.DictReader(io.StringIO(raw_text))
                     for row in reader:
@@ -1880,21 +1905,45 @@ async def _bulk_load_nse_fo_bhavcopy(
                             "as_of": date_iso,
                         }
                         parsed_rows_for_date += 1
+                        csv_parsed += 1
 
+                    base_lower = os.path.basename(csv_name).lower()
+                    if base_lower.startswith("op"):
+                        op_rows_for_date += csv_parsed
+                    elif base_lower.startswith("fo"):
+                        fo_rows_for_date += csv_parsed
+                    print(
+                        f"[BHAVCOPY_DIAG] csv_parsed date={date_nse} file={csv_name} "
+                        f"rows={csv_parsed} cache_size={len(_FO_BHAVCOPY_CACHE)}"
+                    )
+
+                print(
+                    f"[BHAVCOPY_DIAG] date_summary date={date_nse} op_rows={op_rows_for_date} "
+                    f"fo_rows={fo_rows_for_date} total_parsed={parsed_rows_for_date} "
+                    f"cache_size={len(_FO_BHAVCOPY_CACHE)}"
+                )
                 if parsed_rows_for_date > 0 or len(_FO_BHAVCOPY_CACHE) > count_before:
                     _FO_BHAVCOPY_LOADED_DATES.add(ymd)
                     loaded_any = True
                     loaded_for_date = True
         except Exception as exc:
-            print(f"[BHAVCOPY_ERR] date={date_nse} err={exc}")
+            print(f"[BHAVCOPY_DIAG] api_reports_err date={date_nse} err={exc}")
             continue
 
         if loaded_for_date:
             break
 
         if loaded_any:
+            print(
+                f"[BHAVCOPY_DIAG] done loaded_any={loaded_any} "
+                f"cache_size={len(_FO_BHAVCOPY_CACHE)} loaded_dates={sorted(_FO_BHAVCOPY_LOADED_DATES)}"
+            )
             return loaded_any
 
+    print(
+        f"[BHAVCOPY_DIAG] done loaded_any={loaded_any} "
+        f"cache_size={len(_FO_BHAVCOPY_CACHE)} loaded_dates={sorted(_FO_BHAVCOPY_LOADED_DATES)}"
+    )
     return loaded_any
 async def _fetch_bhavcopy_eod_bar(
     meta: Dict[str, Any], now_ist: Optional[datetime] = None
@@ -2233,6 +2282,10 @@ async def _build_free_option_chain_fallback(
     rows: List[Dict[str, Any]] = []
     total_ce_oi = 0.0
     total_pe_oi = 0.0
+    ce_bhav_hits = 0
+    pe_bhav_hits = 0
+    ce_synth_hits = 0
+    pe_synth_hits = 0
 
     for offset in range(-8, 9):
         strike = round(atm + offset * step, 2)
@@ -2262,6 +2315,14 @@ async def _build_free_option_chain_fallback(
 
         has_bhav_ce = bool(fo_ce and float(fo_ce.get("ltp") or 0) > 0)
         has_bhav_pe = bool(fo_pe and float(fo_pe.get("ltp") or 0) > 0)
+        if has_bhav_ce:
+            ce_bhav_hits += 1
+        else:
+            ce_synth_hits += 1
+        if has_bhav_pe:
+            pe_bhav_hits += 1
+        else:
+            pe_synth_hits += 1
 
         ce_ltp = round(float(fo_ce["ltp"]), 2) if has_bhav_ce else None
         pe_ltp = round(float(fo_pe["ltp"]), 2) if has_bhav_pe else None
@@ -2362,6 +2423,27 @@ async def _build_free_option_chain_fallback(
                 "source_mode": "EOD_PREVIEW",
             }
         )
+
+    sym_expiries = sorted(
+        {str(k_exp) for (k_sym, k_exp, _, _) in _FO_BHAVCOPY_CACHE.keys() if k_sym == sym_upper}
+    )[:6]
+    sym_sample_keys = [
+        f"{k[0]}|{k[1]}|{k[2]}|{k[3]}"
+        for k in _FO_BHAVCOPY_CACHE.keys()
+        if k[0] == sym_upper
+    ][:5]
+    global_sample_keys = [
+        f"{k[0]}|{k[1]}|{k[2]}|{k[3]}"
+        for k in list(_FO_BHAVCOPY_CACHE.keys())[:5]
+    ]
+    print(
+        f"[OC_MATCH_DIAG] req_symbol={symbol!r} norm_symbol={sym_upper!r} "
+        f"req_expiry={expiry!r} chosen_expiry={chosen_expiry!r} exp_norm={exp_norm!r} "
+        f"cache_size={len(_FO_BHAVCOPY_CACHE)} sym_expiries={sym_expiries} "
+        f"sym_sample_keys={sym_sample_keys} global_sample_keys={global_sample_keys} "
+        f"ce_bhav={ce_bhav_hits} ce_synth={ce_synth_hits} "
+        f"pe_bhav={pe_bhav_hits} pe_synth={pe_synth_hits}"
+    )
 
     prev_close_val = await _resolve_prev_close_price(meta, spot_price)
     price_change_val = round(spot_price - prev_close_val, 2)
