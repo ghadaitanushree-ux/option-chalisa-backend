@@ -2319,24 +2319,24 @@ async def _build_free_option_chain_fallback(
 
     if seg == "INDEX":
         if configured_step > 0:
-            step = configured_step
+            fallback_step = configured_step
         elif sym_upper in {"BANKNIFTY", "SENSEX"}:
-            step = 100.0
+            fallback_step = 100.0
         elif sym_upper == "MIDCPNIFTY":
-            step = 25.0
+            fallback_step = 25.0
         else:
-            step = 50.0
+            fallback_step = 50.0
     else:
         if spot_price <= 250:
-            step = 2.5
+            fallback_step = 2.5
         elif spot_price <= 500:
-            step = 5.0
+            fallback_step = 5.0
         elif spot_price <= 1000:
-            step = 10.0
+            fallback_step = 10.0
         elif spot_price <= 2500:
-            step = 20.0
+            fallback_step = 20.0
         else:
-            step = 50.0
+            fallback_step = 50.0
     fo_stale = _is_fo_bhavcopy_stale(now_ist)
     recheck_due = (
         time.monotonic() - _FO_BHAVCOPY_LAST_CHECK_MONO
@@ -2372,7 +2372,64 @@ async def _build_free_option_chain_fallback(
         )
 
     exp_norm = _normalize_fo_expiry(chosen_expiry)
-    atm = round(spot_price / step) * step
+    bhav_strikes = sorted(
+        {
+            round(float(k_str), 2)
+            for (k_sym, k_exp, _, k_str) in _FO_BHAVCOPY_CACHE.keys()
+            if k_sym == sym_upper and str(k_exp) == exp_norm
+        }
+    )
+    if not bhav_strikes and exp_norm:
+        bhav_strikes = sorted(
+            {
+                round(float(k_str), 2)
+                for (k_sym, k_exp, _, k_str) in _FO_BHAVCOPY_CACHE.keys()
+                if k_sym == sym_upper
+                and (exp_norm in str(k_exp) or str(k_exp) in exp_norm)
+            }
+        )
+
+    if bhav_strikes:
+        atm_idx = min(
+            range(len(bhav_strikes)),
+            key=lambda idx: abs(bhav_strikes[idx] - spot_price),
+        )
+        atm = bhav_strikes[atm_idx]
+        window_size = 19  # ~17-21 strikes centered on ATM
+        half_window = window_size // 2
+        start_idx = max(0, atm_idx - half_window)
+        end_idx = min(len(bhav_strikes), start_idx + window_size)
+        if end_idx - start_idx < window_size and start_idx > 0:
+            start_idx = max(0, end_idx - window_size)
+        strike_list = bhav_strikes[start_idx:end_idx]
+
+        atm_diffs = [
+            round(strike_list[i + 1] - strike_list[i], 2)
+            for i in range(len(strike_list) - 1)
+            if (strike_list[i + 1] - strike_list[i]) > 0.01
+        ]
+        if not atm_diffs and len(bhav_strikes) >= 2:
+            atm_diffs = [
+                round(bhav_strikes[i + 1] - bhav_strikes[i], 2)
+                for i in range(len(bhav_strikes) - 1)
+                if (bhav_strikes[i + 1] - bhav_strikes[i]) > 0.01
+            ]
+
+        if (
+            seg == "INDEX"
+            and sym_upper in {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"}
+            and configured_step > 0
+        ):
+            step = configured_step
+        elif atm_diffs:
+            step = min(atm_diffs)
+        else:
+            step = fallback_step
+    else:
+        step = fallback_step
+        atm = round(spot_price / step) * step
+        strike_list = [round(atm + offset * step, 2) for offset in range(-8, 9)]
+
     rows: List[Dict[str, Any]] = []
     total_ce_oi = 0.0
     total_pe_oi = 0.0
@@ -2381,8 +2438,7 @@ async def _build_free_option_chain_fallback(
     ce_synth_hits = 0
     pe_synth_hits = 0
 
-    for offset in range(-8, 9):
-        strike = round(atm + offset * step, 2)
+    for strike in strike_list:
 
         fo_ce = _FO_BHAVCOPY_CACHE.get((sym_upper, exp_norm, "CE", float(strike)))
         fo_pe = _FO_BHAVCOPY_CACHE.get((sym_upper, exp_norm, "PE", float(strike)))
@@ -2530,10 +2586,14 @@ async def _build_free_option_chain_fallback(
         f"{k[0]}|{k[1]}|{k[2]}|{k[3]}"
         for k in list(_FO_BHAVCOPY_CACHE.keys())[:5]
     ]
+    resolved_step_out: Any = (
+        int(step) if float(step).is_integer() else round(float(step), 2)
+    )
     print(
         f"[OC_MATCH_DIAG] req_symbol={symbol!r} norm_symbol={sym_upper!r} "
         f"req_expiry={expiry!r} chosen_expiry={chosen_expiry!r} exp_norm={exp_norm!r} "
         f"bhavcopy_date={_FO_BHAVCOPY_ACTIVE_DATE!r} cache_size={len(_FO_BHAVCOPY_CACHE)} "
+        f"bhav_strikes={len(bhav_strikes)} strike_step={resolved_step_out} rows={len(rows)} "
         f"sym_expiries={sym_expiries} sym_sample_keys={sym_sample_keys} "
         f"global_sample_keys={global_sample_keys} "
         f"ce_bhav={ce_bhav_hits} ce_synth={ce_synth_hits} "
@@ -2568,7 +2628,7 @@ async def _build_free_option_chain_fallback(
         "expiry": chosen_expiry,
         "expiries": expiries,
         "lot_size": meta["lot_size"],
-        "strike_step": meta["strike_step"],
+        "strike_step": resolved_step_out,
         "pcr": pcr,
         "bhavcopy_date": _FO_BHAVCOPY_ACTIVE_DATE,
         "market_open": is_market_open(now_ist),
