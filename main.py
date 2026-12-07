@@ -1689,10 +1689,10 @@ async def _bulk_load_nse_fo_bhavcopy(
                 target_csvs = op_names + [n for n in csv_names if n not in op_names]
                 count_before = len(_FO_BHAVCOPY_CACHE)
                 for csv_name in target_csvs:
-                    raw_text = zf.read(csv_name).decode("utf-8", errors="ignore")
-                    reader = csv.DictReader(io.StringIO(raw_text))
-                        for row in reader:
-                            norm = {
+                            raw_text = zf.read(csv_name).decode("utf-8", errors="ignore")
+                            reader = csv.DictReader(io.StringIO(raw_text))
+                            for row in reader:
+                                norm = {
                                 (k or "").strip().upper(): ((v or "").strip() if v is not None else "")
                                 for k, v in row.items()
                                 if k is not None
