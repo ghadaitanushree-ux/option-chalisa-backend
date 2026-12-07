@@ -1801,25 +1801,25 @@ async def _bulk_load_nse_fo_bhavcopy(
                 if ltp_val is None or ltp_val <= 0:
                     continue
 
-                            oi_raw = norm.get("OI_NO_CON") or norm.get("OPEN_INT") or norm.get("OPNINTRST") or "0"
-                            try:
-                                oi_val = float(oi_raw)
-                            except ValueError:
-                                oi_val = 0.0
+                oi_raw = norm.get("OI_NO_CON") or norm.get("OPEN_INT") or norm.get("OPNINTRST") or "0"
+                try:
+                    oi_val = float(oi_raw)
+                except ValueError:
+                    oi_val = 0.0
 
-                            vol_raw = norm.get("TTLTRDVOL") or norm.get("VAL_INLAKH") or norm.get("CONTRACTS") or "0"
-                            try:
-                                vol_val = int(float(vol_raw))
-                            except ValueError:
-                                vol_val = 0
+                vol_raw = norm.get("TTLTRDVOL") or norm.get("VAL_INLAKH") or norm.get("CONTRACTS") or "0"
+                try:
+                    vol_val = int(float(vol_raw))
+                except ValueError:
+                    vol_val = 0
 
-                            key = (sym, exp_norm, opt_type, strike_val)
-                            _FO_BHAVCOPY_CACHE[key] = {
-                                "ltp": round(float(ltp_val), 2),
-                                "oi": oi_val,
-                                "volume": vol_val,
-                                "as_of": date_iso,
-                            }
+                key = (sym, exp_norm, opt_type, strike_val)
+                _FO_BHAVCOPY_CACHE[key] = {
+                    "ltp": round(float(ltp_val), 2),
+                    "oi": oi_val,
+                    "volume": vol_val,
+                    "as_of": date_iso,
+                }
 
                 if len(_FO_BHAVCOPY_CACHE) > count_before:
                     _FO_BHAVCOPY_LOADED_DATES.add(ymd)
