@@ -1672,7 +1672,7 @@ async def _bulk_load_nse_fo_bhavcopy(
                     f"https://archives.nseindia.com/archives/fo/bhav/fo{dmy_short}.zip",
                 ]
 
-        loaded_for_date = False
+    loaded_for_date = False
         for url in nse_fo_urls:
             if loaded_for_date:
                 break
@@ -1681,15 +1681,14 @@ async def _bulk_load_nse_fo_bhavcopy(
                 if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
                     print(f"[BHAVCOPY_SKIP] url={url} status={resp.status_code}")
                     continue
-                    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
                     csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
                     if not csv_names:
                         continue
 
-                    op_names = [n for n in csv_names if n.lower().startswith("op")]
-                    target_csvs = op_names + [n for n in csv_names if n not in op_names]
-
-                    count_before = len(_FO_BHAVCOPY_CACHE)
+                op_names = [n for n in csv_names if n.lower().startswith("op")]
+                target_csvs = op_names + [n for n in csv_names if n not in op_names]
+                            count_before = len(_FO_BHAVCOPY_CACHE)
                     for csv_name in target_csvs:
                         raw_text = zf.read(csv_name).decode("utf-8", errors="ignore")
                         reader = csv.DictReader(io.StringIO(raw_text))
