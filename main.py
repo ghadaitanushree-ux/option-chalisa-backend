@@ -79,13 +79,14 @@ async def _preload_bhavcopy_on_startup() -> None:
     try:
         if not _FO_BHAVCOPY_CACHE:
             now_local = datetime.now(IST) if "IST" in globals() else datetime.now()
-            cand_dates = [now_local.date() - timedelta(days=i) for i in range(3)]
-            nse_hdrs = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "Accept": "*/*",
-                "Referer": "https://www.nseindia.com/",
-            }
-            async with httpx.AsyncClient(follow_redirects=True, timeout=5.0) as nse_client:
+cand_dates = [now_local.date() - timedelta(days=i) for i in range(10)]
+nse_hdrs = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nseindia.com/",
+}
+async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as nse_client:
                 await _bulk_load_nse_fo_bhavcopy(nse_client, nse_hdrs, cand_dates)
     except Exception:
         pass
