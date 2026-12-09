@@ -11,6 +11,8 @@ import json
 import math
 import os
 import re
+import tempfile
+import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlencode
@@ -47,6 +49,37 @@ _FO_BHAVCOPY_ACTIVE_DATE: Optional[str] = None
 _FO_BHAVCOPY_LAST_CHECK_MONO: float = 0.0
 _FO_BHAVCOPY_RECHECK_INTERVAL_SEC: float = 180.0
 _FO_BHAVCOPY_LOCK = asyncio.Lock()
+
+_INDIA_VIX_KEY = "NSE_INDEX|India VIX"
+
+
+def _resolve_iv_history_file() -> str:
+    env_path = os.getenv("IV_HISTORY_FILE", "").strip()
+    if env_path:
+        return os.path.abspath(env_path)
+    try:
+        file_ref = globals().get("__file__")
+        base_dir = os.path.dirname(os.path.abspath(file_ref)) if file_ref else os.path.abspath(os.getcwd())
+    except Exception:
+        base_dir = os.path.abspath(os.getcwd())
+    if not base_dir:
+        base_dir = os.path.abspath(os.getcwd())
+    primary_path = os.path.join(base_dir, "iv_history.json")
+    try:
+        if os.access(base_dir, os.W_OK):
+            return primary_path
+    except Exception:
+        pass
+    return os.path.join(tempfile.gettempdir(), "option_chalisa_iv_history.json")
+
+
+_IV_HISTORY_FILE = _resolve_iv_history_file()
+_IV_HISTORY_FALLBACK_FILE = os.path.join(tempfile.gettempdir(), "option_chalisa_iv_history.json")
+_IV_HISTORY_MAX_DAYS = 252
+_IV_HISTORY_CACHE: Dict[str, Dict[str, float]] = {}
+_IV_HISTORY_LOADED: bool = False
+_IV_HISTORY_LOCK = threading.Lock()
+_IVP_INSUFFICIENT_NOTICE_LOGGED: Set[str] = set()
 
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 UPSTOX_BASE_URL = "https://api.upstox.com/v2"
@@ -413,6 +446,21 @@ SEED_FNO_STOCKS: List[Dict[str, Any]] = [
 FNO_STOCKS: List[Dict[str, Any]] = [dict(x) for x in SEED_FNO_STOCKS]
 SYMBOL_MAP: Dict[str, Dict[str, Any]] = {
     item["symbol"]: item for item in (FNO_INDICES + FNO_STOCKS)
+}
+INDIA_VIX_META: Dict[str, Any] = {
+    "symbol": "INDIAVIX",
+    "name": "INDIA VIX",
+    "segment": "INDEX",
+    "instrument_key": _INDIA_VIX_KEY,
+    "lot_size": 1,
+    "strike_step": 1,
+}
+SPECIAL_INDEX_MAP: Dict[str, Dict[str, Any]] = {
+    "INDIAVIX": INDIA_VIX_META,
+    "INDIA VIX": INDIA_VIX_META,
+    "NSE_INDEX|INDIA VIX": INDIA_VIX_META,
+    "NSE_INDEX:INDIA VIX": INDIA_VIX_META,
+    "^INDIAVIX": INDIA_VIX_META,
 }
 FO_SYMBOL_KEY_MAP: Dict[str, str] = {}
 _FNO_SYNC_LOCK = asyncio.Lock()
@@ -837,6 +885,8 @@ def resolve_symbol(symbol: str) -> Dict[str, Any]:
     sym = symbol.upper().strip()
     if sym in SYMBOL_MAP:
         return SYMBOL_MAP[sym]
+    if sym in SPECIAL_INDEX_MAP:
+        return dict(SPECIAL_INDEX_MAP[sym])
     return {
         "symbol": sym,
         "name": sym,
@@ -1017,6 +1067,301 @@ async def fetch_live_spot_and_fut(
             pass
 
     return spot_price, fut_price, fut_instrument_key
+
+
+async def fetch_live_india_vix(client: Optional[httpx.AsyncClient]) -> Dict[str, Optional[float]]:
+    """Fetch live India VIX quote using the active user/context Upstox token."""
+    vix_ltp: Optional[float] = None
+    vix_prev_close: Optional[float] = None
+    vix_change_pct: Optional[float] = None
+
+    def _extract_vix_fields(
+        payload: Any,
+    ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            return None, None, None
+        for k, info in data.items():
+            if not isinstance(info, dict):
+                continue
+            ikey = (
+                str(
+                    info.get("instrument_token")
+                    or info.get("instrument_key")
+                    or k
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            k_str = str(k or "").strip()
+            k_norm = k_str.lower()
+            if (
+                "india vix" not in ikey
+                and "india vix" not in k_norm
+                and "india vix" not in k_str.lower()
+            ):
+                continue
+            raw_ltp = info.get("last_price")
+            if raw_ltp is None:
+                continue
+            try:
+                ltp_val = float(raw_ltp)
+            except Exception:
+                continue
+            if ltp_val <= 0 or math.isnan(ltp_val) or math.isinf(ltp_val):
+                continue
+
+            ltp_clean = round(ltp_val, 2)
+            prev_clean: Optional[float] = None
+            net_chg = info.get("net_change")
+            ohlc = info.get("ohlc") if isinstance(info.get("ohlc"), dict) else {}
+
+            if net_chg is not None:
+                try:
+                    calc_prev = ltp_val - float(net_chg)
+                    if (
+                        calc_prev > 0
+                        and not math.isnan(calc_prev)
+                        and not math.isinf(calc_prev)
+                    ):
+                        prev_clean = round(calc_prev, 2)
+                except Exception:
+                    pass
+
+            if prev_clean is None and ohlc.get("close") is not None:
+                try:
+                    c_val = float(ohlc["close"])
+                    if c_val > 0 and not math.isnan(c_val) and not math.isinf(c_val):
+                        prev_clean = round(c_val, 2)
+                except Exception:
+                    pass
+
+            chg_pct: Optional[float] = None
+            if prev_clean is not None and prev_clean > 0:
+                chg_pct = round(((ltp_clean - prev_clean) / prev_clean) * 100.0, 2)
+
+            return ltp_clean, prev_clean, chg_pct
+        return None, None, None
+
+    if client is None:
+        client = await get_http_client()
+
+    upstox_sem, pacing_lock = _get_upstox_rate_guards()
+
+    async def _fetch_vix_endpoint(path: str) -> Optional[Any]:
+        global _UPSTOX_LAST_REQ_TS, _UPSTOX_COOLDOWN_UNTIL
+        url = f"{UPSTOX_BASE_URL}{path}"
+        req_headers = get_auth_headers()
+        for attempt in range(4):
+            async with upstox_sem:
+                async with pacing_lock:
+                    now_ts = time.monotonic()
+                    if now_ts < _UPSTOX_COOLDOWN_UNTIL:
+                        await asyncio.sleep(_UPSTOX_COOLDOWN_UNTIL - now_ts)
+                        now_ts = time.monotonic()
+                    elapsed = now_ts - _UPSTOX_LAST_REQ_TS
+                    if elapsed < _UPSTOX_MIN_GAP_SEC:
+                        await asyncio.sleep(_UPSTOX_MIN_GAP_SEC - elapsed)
+                    _UPSTOX_LAST_REQ_TS = time.monotonic()
+                resp = await client.get(
+                    url,
+                    headers=req_headers,
+                    params={"instrument_key": _INDIA_VIX_KEY},
+                    timeout=10.0,
+                )
+            if resp.status_code == 200:
+                return resp.json()
+            short_body = (resp.text or "").strip().replace("\n", " ")[:300]
+            body_lower = short_body.lower()
+            is_rate_limited = resp.status_code == 429 or (
+                resp.status_code in (403, 503)
+                and (
+                    "error 1015" in body_lower
+                    or "1015" in body_lower
+                    or "rate limit" in body_lower
+                )
+            )
+            print(
+                f"[INDIA_VIX_NON_200] url={url} status={resp.status_code} attempt={attempt + 1} body={short_body}"
+            )
+            if is_rate_limited and attempt < len(_UPSTOX_RATE_LIMIT_BACKOFFS):
+                delay = _UPSTOX_RATE_LIMIT_BACKOFFS[attempt]
+                _UPSTOX_COOLDOWN_UNTIL = max(
+                    _UPSTOX_COOLDOWN_UNTIL, time.monotonic() + delay
+                )
+                print(
+                    f"[INDIA_VIX_RATE_LIMIT_BACKOFF] url={url} status={resp.status_code} retry_in={delay:.1f}s attempt={attempt + 1}"
+                )
+                await asyncio.sleep(delay)
+                continue
+            if resp.status_code in (502, 503, 504) and attempt < 3:
+                await asyncio.sleep(1.0 * (attempt + 1))
+                continue
+            return None
+        return None
+
+    try:
+        quotes_resp = await _fetch_vix_endpoint("/market-quote/quotes")
+        vix_ltp, vix_prev_close, vix_change_pct = _extract_vix_fields(quotes_resp)
+    except Exception as exc:
+        print(f"[INDIA_VIX_QUOTES_ERR] err={repr(exc)}")
+
+    if vix_ltp is None:
+        try:
+            ltp_resp = await _fetch_vix_endpoint("/market-quote/ltp")
+            vix_ltp, vix_prev_close, vix_change_pct = _extract_vix_fields(ltp_resp)
+        except Exception as exc:
+            print(f"[INDIA_VIX_LTP_ERR] err={repr(exc)}")
+
+    return {
+        "vix_ltp": vix_ltp,
+        "vix_prev_close": vix_prev_close,
+        "vix_change_pct": vix_change_pct,
+    }
+
+
+def _load_iv_history_unlocked(force_reload: bool = False) -> None:
+    global _IV_HISTORY_LOADED, _IV_HISTORY_CACHE, _IV_HISTORY_FILE
+    if _IV_HISTORY_LOADED and not force_reload:
+        return
+    loaded: Dict[str, Dict[str, float]] = {}
+    candidate_paths = [_IV_HISTORY_FILE]
+    if _IV_HISTORY_FALLBACK_FILE not in candidate_paths:
+        candidate_paths.append(_IV_HISTORY_FALLBACK_FILE)
+
+    for path in candidate_paths:
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                for sym, entries in raw.items():
+                    if not isinstance(entries, dict):
+                        continue
+                    sym_key = str(sym).strip().upper()
+                    clean_entries: Dict[str, float] = {}
+                    for dt_str, iv_val in entries.items():
+                        try:
+                            v = float(iv_val)
+                        except Exception:
+                            continue
+                        if v > 0 and not math.isnan(v) and not math.isinf(v):
+                            clean_entries[str(dt_str).strip()[:10]] = round(v, 2)
+                    if clean_entries:
+                        sorted_dates = sorted(clean_entries.keys())[-_IV_HISTORY_MAX_DAYS:]
+                        loaded[sym_key] = {d: clean_entries[d] for d in sorted_dates}
+            _IV_HISTORY_FILE = os.path.abspath(path)
+            break
+        except Exception as exc:
+            print(f"[IV_HISTORY_LOAD_ERR] path={path} err={repr(exc)}")
+    _IV_HISTORY_CACHE = loaded
+    _IV_HISTORY_LOADED = True
+
+
+def _save_iv_history_unlocked() -> None:
+    global _IV_HISTORY_FILE
+    targets = [os.path.abspath(_IV_HISTORY_FILE)]
+    fallback_abs = os.path.abspath(_IV_HISTORY_FALLBACK_FILE)
+    if fallback_abs not in targets:
+        targets.append(fallback_abs)
+
+    for target_path in targets:
+        try:
+            parent_dir = os.path.dirname(target_path)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+            tmp_path = f"{target_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(_IV_HISTORY_CACHE, fh, indent=2, sort_keys=True)
+            os.replace(tmp_path, target_path)
+            _IV_HISTORY_FILE = target_path
+            return
+        except Exception as exc:
+            print(f"[IV_HISTORY_SAVE_ERR] path={target_path} err={repr(exc)}")
+
+
+def _compute_atm_iv(
+    strikes_out: List[Dict[str, Any]], spot_price: float
+) -> Optional[float]:
+    if not strikes_out:
+        return None
+    if spot_price and spot_price > 0:
+        ordered = sorted(
+            strikes_out,
+            key=lambda r: abs(float(r.get("strike") or 0.0) - float(spot_price)),
+        )
+        atm_ivs: List[float] = []
+        for row in ordered[:1]:
+            for side in ("call", "put"):
+                iv_val = float((row.get(side) or {}).get("iv") or 0.0)
+                if iv_val > 0 and not math.isnan(iv_val) and not math.isinf(iv_val):
+                    atm_ivs.append(iv_val)
+        if atm_ivs:
+            return round(sum(atm_ivs) / len(atm_ivs), 2)
+
+        near_ivs: List[float] = []
+        for row in ordered[:2]:
+            for side in ("call", "put"):
+                iv_val = float((row.get(side) or {}).get("iv") or 0.0)
+                if iv_val > 0 and not math.isnan(iv_val) and not math.isinf(iv_val):
+                    near_ivs.append(iv_val)
+        if near_ivs:
+            return round(sum(near_ivs) / len(near_ivs), 2)
+
+    all_ivs: List[float] = []
+    for row in strikes_out:
+        for side in ("call", "put"):
+            iv_val = float((row.get(side) or {}).get("iv") or 0.0)
+            if iv_val > 0 and not math.isnan(iv_val) and not math.isinf(iv_val):
+                all_ivs.append(iv_val)
+    if all_ivs:
+        return round(sum(all_ivs) / len(all_ivs), 2)
+    return None
+
+
+def _record_and_compute_ivp(
+    symbol: str, atm_iv: Optional[float], now_ist: Optional[datetime] = None
+) -> Optional[float]:
+    if atm_iv is None or atm_iv <= 0 or math.isnan(atm_iv) or math.isinf(atm_iv):
+        return None
+
+    sym_key = str(symbol or "").strip().upper()
+    if not sym_key:
+        return None
+    today_str = (now_ist or datetime.now(IST)).strftime("%Y-%m-%d")
+    current_atm_iv = round(float(atm_iv), 2)
+
+    with _IV_HISTORY_LOCK:
+        _load_iv_history_unlocked()
+        sym_hist = dict(_IV_HISTORY_CACHE.get(sym_key) or {})
+        hist_ivs = [
+            float(val)
+            for dt_k, val in sym_hist.items()
+            if dt_k != today_str and float(val) > 0
+        ]
+        sym_hist[today_str] = current_atm_iv
+        trimmed_dates = sorted(sym_hist.keys())[-_IV_HISTORY_MAX_DAYS:]
+        updated_hist = {d: sym_hist[d] for d in trimmed_dates}
+        _IV_HISTORY_CACHE[sym_key] = updated_hist
+        _save_iv_history_unlocked()
+        total_days = len(updated_hist)
+
+        if not hist_ivs or total_days < 2:
+            if sym_key not in _IVP_INSUFFICIENT_NOTICE_LOGGED:
+                _IVP_INSUFFICIENT_NOTICE_LOGGED.add(sym_key)
+                print(
+                    f"[IVP_NOTICE] symbol={sym_key} ivp=None "
+                    f"(fewer than 2 distinct trading days in {_IV_HISTORY_FILE}; "
+                    f"recorded_days={total_days})"
+                )
+            return None
+
+    return round(
+        (sum(1 for h in hist_ivs if h < current_atm_iv) / len(hist_ivs)) * 100.0,
+        1,
+    )
 
 
 def format_lakhs(val: float) -> str:
@@ -1318,7 +1663,23 @@ async def _fetch_nse_spot_price(symbol: str) -> Optional[float]:
     }
     try:
         await client.get("https://www.nseindia.com/", headers=headers, timeout=8.0)
-        if sym in ("NIFTY", "NIFTY50", "NIFTY 50", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
+        if sym in ("INDIAVIX", "INDIA VIX"):
+            resp = await client.get(
+                "https://www.nseindia.com/api/allIndices",
+                headers=headers,
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                for item in payload.get("data") or []:
+                    idx_label = str(item.get("index") or item.get("indexSymbol") or "").strip().upper()
+                    if idx_label == "INDIA VIX":
+                        last_p = item.get("last")
+                        if last_p is not None:
+                            val = float(last_p)
+                            if val > 0:
+                                return val
+        elif sym in ("NIFTY", "NIFTY50", "NIFTY 50", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
             idx_name = "NIFTY 50" if sym in ("NIFTY", "NIFTY50", "NIFTY 50") else (
                 "NIFTY BANK" if sym == "BANKNIFTY" else (
                     "NIFTY FIN SERVICE" if sym == "FINNIFTY" else "NIFTY MID SELECT"
@@ -1375,6 +1736,8 @@ _BHAVCOPY_INDEX_ALIASES: Dict[str, str] = {
     "NIFTYNXT50": "NIFTYNXT50",
     "BSE SENSEX": "SENSEX",
     "SENSEX": "SENSEX",
+    "INDIA VIX": "INDIAVIX",
+    "INDIAVIX": "INDIAVIX",
 }
 
 
@@ -2094,6 +2457,8 @@ _STOCK_STATIC_SPOT_HINTS: Dict[str, float] = {
     "SENSEX": 81500.0,
     "BSESN": 81500.0,
     "^BSESN": 81500.0,
+    "INDIAVIX": 14.0,
+    "INDIA VIX": 14.0,
     "ITC": 305.0,
     "RELIANCE": 1310.0,
     "HDFCBANK": 1740.0,
@@ -2145,6 +2510,8 @@ async def _fetch_google_finance_spot(sym: str) -> Optional[float]:
         "SENSEX": "SENSEX:INDEXBOM",
         "BSESN": "SENSEX:INDEXBOM",
         "^BSESN": "SENSEX:INDEXBOM",
+        "INDIAVIX": "INDIA_VIX:INDEXNSE",
+        "INDIA VIX": "INDIA_VIX:INDEXNSE",
     }
     gf_ticker = gf_map.get(clean_sym, f"{clean_sym}:NSE")
     url = f"https://www.google.com/finance/quote/{quote(gf_ticker, safe=':')}"
@@ -2482,7 +2849,7 @@ async def _build_free_option_chain_fallback(
             intrinsic_ce = max(0.0, spot_price - strike)
             intrinsic_pe = max(0.0, strike - spot_price)
 
-            iv_factor = max(0.65, min(1.8, (iv if "iv" in locals() and iv else 14.5) / 14.5))
+            iv_factor = 1.0
             time_decay = math.exp(-((dist / max(step * 5.5, 1.0)) ** 2))
 
             base_tv = step * 1.18 * iv_factor * time_decay
@@ -2608,6 +2975,28 @@ async def _build_free_option_chain_fallback(
         else 0.0
     )
     pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
+
+    india_vix_val: Optional[float] = None
+    vix_prev_close_val: Optional[float] = None
+    vix_change_pct_val: Optional[float] = None
+    try:
+        vix_meta = resolve_symbol("INDIAVIX")
+        vix_spot, vix_source = await _resolve_free_spot_with_source(vix_meta)
+        if vix_spot and float(vix_spot) > 0 and vix_source != "STATIC_DEFAULT":
+            india_vix_val = round(float(vix_spot), 2)
+            vix_prev = await _resolve_prev_close_price(vix_meta, india_vix_val)
+            if vix_prev and float(vix_prev) > 0:
+                vix_prev_close_val = round(float(vix_prev), 2)
+                vix_change_pct_val = round(
+                    ((india_vix_val - vix_prev_close_val) / vix_prev_close_val) * 100.0,
+                    2,
+                )
+    except Exception as exc:
+        print(f"[FREE_OC_VIX_ERR] err={repr(exc)}")
+
+    atm_iv_val = _compute_atm_iv(rows, float(spot_price))
+    ivp_val = _record_and_compute_ivp(meta["symbol"], atm_iv_val, now_ist=now_ist)
+
     return {
         "source": free_spot_source,
         "spot_source": free_spot_source,
@@ -2630,6 +3019,11 @@ async def _build_free_option_chain_fallback(
         "lot_size": meta["lot_size"],
         "strike_step": resolved_step_out,
         "pcr": pcr,
+        "india_vix": india_vix_val,
+        "vix_prev_close": vix_prev_close_val,
+        "vix_change_pct": vix_change_pct_val,
+        "atm_iv": atm_iv_val,
+        "ivp": ivp_val,
         "bhavcopy_date": _FO_BHAVCOPY_ACTIVE_DATE,
         "market_open": is_market_open(now_ist),
         "timestamp": now_ist.isoformat(),
@@ -2661,8 +3055,9 @@ async def build_live_option_chain(
         )
 
     chain_spot = float(raw_rows[0].get("underlying_spot_price") or 0.0)
-    spot_price, fut_price, fut_instrument_key = await fetch_live_spot_and_fut(
-        client, meta, expiry_contracts, chain_spot
+    (spot_price, fut_price, fut_instrument_key), vix_quote = await asyncio.gather(
+        fetch_live_spot_and_fut(client, meta, expiry_contracts, chain_spot),
+        fetch_live_india_vix(client),
     )
 
     pcr = float(raw_rows[0].get("pcr") or 0.0)
@@ -2749,6 +3144,8 @@ async def build_live_option_chain(
         if live_prev_close > 0
         else 0.0
     )
+    atm_iv = _compute_atm_iv(strikes_out, float(spot_price))
+    ivp = _record_and_compute_ivp(meta["symbol"], atm_iv, now_ist=now_ist)
 
     result = {
         "source": "UPSTOX_LIVE",
@@ -2766,6 +3163,11 @@ async def build_live_option_chain(
         "lot_size": meta["lot_size"],
         "strike_step": meta["strike_step"],
         "pcr": pcr,
+        "india_vix": vix_quote.get("vix_ltp"),
+        "vix_prev_close": vix_quote.get("vix_prev_close"),
+        "vix_change_pct": vix_quote.get("vix_change_pct"),
+        "atm_iv": atm_iv,
+        "ivp": ivp,
         "market_open": market_open_flag,
         "timestamp": now_ist.isoformat(),
         "rows": strikes_out,
@@ -3327,6 +3729,8 @@ _YFINANCE_INDEX_MAP: Dict[str, str] = {
     "SENSEX": "^BSESN",
     "NIFTYIT": "^CNXIT",
     "INDIAVIX": "^INDIAVIX",
+    "INDIA VIX": "^INDIAVIX",
+    "NSE_INDEX|INDIA VIX": "^INDIAVIX",
 }
 
 
@@ -4065,7 +4469,7 @@ def _parse_option_symbol(
     raw_symbol: str,
 ) -> Optional[Tuple[str, Optional[float], str]]:
     sym = str(raw_symbol or "").strip().upper()
-    if not sym or sym in SYMBOL_MAP or "|" in sym:
+    if not sym or sym in SYMBOL_MAP or sym in SPECIAL_INDEX_MAP or "|" in sym:
         return None
     if not (sym.endswith("CE") or sym.endswith("PE")):
         return None
@@ -4146,9 +4550,10 @@ async def get_live_candles(
             if resolved_strike is None and opt_strike is not None:
                 resolved_strike = opt_strike
         elif direct_fo_key and inst_upper not in ("CE", "PE", "OPT", "OPTION"):
-            if raw_symbol.endswith("CE"):
+            direct_fo_upper = str(direct_fo_key).strip().upper()
+            if raw_symbol.endswith("CE") or direct_fo_upper.endswith("CE"):
                 inst_upper = "CE"
-            elif raw_symbol.endswith("PE"):
+            elif raw_symbol.endswith("PE") or direct_fo_upper.endswith("PE"):
                 inst_upper = "PE"
             else:
                 inst_upper = "OPT"
@@ -4238,6 +4643,12 @@ async def get_live_candles(
         resolved_opt_key: Optional[str] = explicit_key or direct_fo_key
         if not resolved_opt_key and is_option_request:
             opt_side = inst_upper if inst_upper in ("CE", "PE") else None
+            if opt_side is None and direct_fo_key:
+                direct_fo_upper = str(direct_fo_key).strip().upper()
+                if direct_fo_upper.endswith("CE"):
+                    opt_side = "CE"
+                elif direct_fo_upper.endswith("PE"):
+                    opt_side = "PE"
             try:
                 oc_data = await build_live_option_chain(
                     symbol=meta["symbol"], expiry=expiry
@@ -4395,7 +4806,8 @@ async def get_live_candles(
                 stale_payload["requested_interval"] = raw_iv
                 stale_payload["cached"] = True
                 return stale_payload
-            stale_cc = CANDLE_CACHE.get(f"{target_key}:{norm_iv}")
+            tok_scope = _token_fingerprint(effective_tok)
+            stale_cc = CANDLE_CACHE.get(f"{tok_scope}:{target_key}:{norm_iv}")
             if stale_cc and stale_cc[1]:
                 candles = [dict(bar) for bar in stale_cc[1]]
             elif _is_rate_limit_error(exc):
@@ -4451,7 +4863,7 @@ async def get_live_candles(
                 used_key = meta["instrument_key"]
                 fallback_used = True
 
-        if not candles and inst_upper != "FUT":
+        if not candles and inst_upper != "FUT" and meta.get("symbol") != "INDIAVIX":
             try:
                 client = await get_http_client()
                 _, _, fut_contracts = await resolve_symbol_expiries(
