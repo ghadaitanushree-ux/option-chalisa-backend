@@ -6,22 +6,24 @@ import csv
 from datetime import datetime, timedelta, time as dt_time
 import gzip
 import hashlib
+import hmac
 import io
 import json
 import math
 import os
 import re
+import secrets
 import tempfile
 import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote, unquote, urlencode
+from urllib.parse import quote, unquote, urlencode, urlparse
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 import httpx
 from pydantic import BaseModel, Field
 
@@ -93,25 +95,395 @@ UPSTOX_NSE_CSV_GZ_URL = (
 _UPSTOX_TOKEN_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "_UPSTOX_TOKEN_CTX", default=None
 )
+_UPSTOX_SESSION_INVALID_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_UPSTOX_SESSION_INVALID_CTX", default=False
+)
 
-_raw_allowed_origins = os.getenv("ALLOWED_ORIGINS", "*").strip()
-ALLOWED_ORIGINS: List[str] = [
-    origin.strip().rstrip("/")
-    for origin in _raw_allowed_origins.split(",")
-    if origin.strip()
-] or ["*"]
-if "*" in ALLOWED_ORIGINS:
-    ALLOWED_ORIGINS = ["*"]
+_DEFAULT_FRONTEND_URL = "https://option-chalisa-frontend-web.vercel.app"
+_DEV_ALLOWED_ORIGINS: Tuple[str, ...] = (
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+)
+
+
+def _is_valid_http_origin(origin: str) -> bool:
+    try:
+        parsed = urlparse(origin.strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def _resolve_frontend_url() -> str:
+    raw = os.getenv("FRONTEND_URL", _DEFAULT_FRONTEND_URL).strip().rstrip("/")
+    if raw and _is_valid_http_origin(raw):
+        return raw
+    return _DEFAULT_FRONTEND_URL
+
+
+def _build_allowed_origins() -> List[str]:
+    origins: List[str] = []
+
+    def _add_origin(candidate: str) -> None:
+        cleaned = candidate.strip().rstrip("/")
+        if cleaned == "*":
+            return
+        if cleaned and _is_valid_http_origin(cleaned) and cleaned not in origins:
+            origins.append(cleaned)
+
+    _add_origin(_DEFAULT_FRONTEND_URL)
+    _add_origin(_resolve_frontend_url())
+
+    raw_env = os.getenv("ALLOWED_ORIGINS", "").strip()
+    if raw_env:
+        parts = [p.strip() for p in raw_env.split(",") if p.strip()]
+        if "*" in parts:
+            print("[CORS_SECURITY_WARN] Wildcard '*' ignored in ALLOWED_ORIGINS; using explicit origin allowlist.")
+        for item in parts:
+            _add_origin(item)
+
+    env_mode = os.getenv("ENVIRONMENT", "").strip().lower()
+    if env_mode not in ("prod", "production"):
+        for dev_origin in _DEV_ALLOWED_ORIGINS:
+            _add_origin(dev_origin)
+
+    return origins or [_DEFAULT_FRONTEND_URL]
+
+
+ALLOWED_ORIGINS: List[str] = _build_allowed_origins()
+
+_SESSION_SIGNING_SECRET: bytes = (
+    os.getenv("SESSION_SIGNING_SECRET", "").strip().encode("utf-8")
+    or secrets.token_bytes(32)
+)
+_SESSION_COOKIE_NAME = "oc_session"
+_SESSION_TTL_SEC = 12 * 3600.0
+_EXCHANGE_CODE_TTL_SEC = 120.0
+_MAX_SESSIONS = 100_000
+_MAX_EXCHANGE_CODES = 50_000
+_MAX_RATE_LIMIT_BUCKETS = 100_000
+_SESSION_STORE: Dict[str, Dict[str, Any]] = {}
+_AUTH_EXCHANGE_CODES: Dict[str, Dict[str, Any]] = {}
+_SESSION_LOCK = threading.Lock()
+
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_BUCKETS: Dict[Tuple[str, str], Deque[float]] = {}
+_RATE_LIMIT_WINDOW_RULES: Dict[str, Tuple[int, float]] = {
+    "/api/option-chain": (60, 60.0),
+    "/api/candles": (90, 60.0),
+    "/api/scanner/run": (10, 60.0),
+    "/api/auth/upstox/login": (15, 60.0),
+    "/api/auth/upstox/callback": (15, 60.0),
+    "/api/auth/session/exchange": (20, 60.0),
+    "/api/auth/logout": (20, 60.0),
+}
+_CONCURRENCY_SEM_BY_LOOP: Dict[Tuple[str, int], asyncio.Semaphore] = {}
+
+MAX_OI_ALERT_WS_CLIENTS = 200
+MAX_OPTION_CHAIN_WS_CLIENTS = 200
+MAX_WS_MESSAGE_BYTES = 8192
+OPTION_CHAIN_CLIENTS: Set[WebSocket] = set()
+
+_SENSITIVE_LOG_RE = re.compile(
+    r"(Bearer\s+[A-Za-z0-9._\-+/=]+|(?:access_token|client_secret|session_id|token|code)=[^\s&\"']+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_sensitive_text(text: Any) -> str:
+    raw = str(text or "")
+    return _SENSITIVE_LOG_RE.sub("[REDACTED]", raw)
+
+
+def _prune_sessions_unlocked(now_mono: float) -> None:
+    # _SESSION_STORE and _AUTH_EXCHANGE_CODES use fixed TTLs so oldest/earliest-expiring
+    # records sit at the head of the dict, enabling O(1)-amortized pruning at 100k scale.
+    popped = 0
+    while _SESSION_STORE and popped < 2048:
+        head_sid, head_rec = next(iter(_SESSION_STORE.items()))
+        if now_mono >= float(head_rec.get("expires_at", 0.0)):
+            _SESSION_STORE.pop(head_sid, None)
+            popped += 1
+        else:
+            break
+    while len(_SESSION_STORE) >= _MAX_SESSIONS:
+        oldest_sid = next(iter(_SESSION_STORE))
+        _SESSION_STORE.pop(oldest_sid, None)
+
+    popped_codes = 0
+    while _AUTH_EXCHANGE_CODES and popped_codes < 2048:
+        head_code, head_rec = next(iter(_AUTH_EXCHANGE_CODES.items()))
+        if now_mono >= float(head_rec.get("expires_at", 0.0)):
+            _AUTH_EXCHANGE_CODES.pop(head_code, None)
+            popped_codes += 1
+        else:
+            break
+    while len(_AUTH_EXCHANGE_CODES) >= _MAX_EXCHANGE_CODES:
+        oldest_code = next(iter(_AUTH_EXCHANGE_CODES))
+        _AUTH_EXCHANGE_CODES.pop(oldest_code, None)
+
+
+def _sign_session_raw(raw_id: str) -> str:
+    return hmac.new(
+        _SESSION_SIGNING_SECRET, raw_id.encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:24]
+
+
+def _verify_signed_session_id(session_id: str) -> bool:
+    if not session_id or not session_id.startswith("oc_sess_") or "." not in session_id:
+        return False
+    body = session_id[len("oc_sess_") :]
+    raw_id, sep, sig = body.partition(".")
+    if not raw_id or not sep or not sig:
+        return False
+    expected = _sign_session_raw(raw_id)
+    return hmac.compare_digest(sig, expected)
+
+
+def _create_user_session(access_token: str) -> Tuple[str, int]:
+    clean_tok = str(access_token or "").strip()
+    raw_id = secrets.token_urlsafe(24)
+    session_id = f"oc_sess_{raw_id}.{_sign_session_raw(raw_id)}"
+    now_mono = time.monotonic()
+    with _SESSION_LOCK:
+        _prune_sessions_unlocked(now_mono)
+        _SESSION_STORE[session_id] = {
+            "token": clean_tok,
+            "created_at": now_mono,
+            "expires_at": now_mono + _SESSION_TTL_SEC,
+        }
+    return session_id, int(_SESSION_TTL_SEC)
+
+
+def _resolve_session_token(session_id: Optional[str]) -> str:
+    sid = str(session_id or "").strip()
+    if not _verify_signed_session_id(sid):
+        return ""
+    now_mono = time.monotonic()
+    with _SESSION_LOCK:
+        rec = _SESSION_STORE.get(sid)
+        if not rec:
+            return ""
+        if now_mono >= float(rec.get("expires_at", 0.0)):
+            _SESSION_STORE.pop(sid, None)
+            return ""
+        return str(rec.get("token") or "").strip()
+
+
+def _revoke_user_session(session_id: Optional[str]) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _SESSION_LOCK:
+        return _SESSION_STORE.pop(sid, None) is not None
+
+
+def _issue_exchange_code(access_token: str) -> str:
+    clean_tok = str(access_token or "").strip()
+    code_id = secrets.token_urlsafe(24)
+    now_mono = time.monotonic()
+    with _SESSION_LOCK:
+        _prune_sessions_unlocked(now_mono)
+        _AUTH_EXCHANGE_CODES[code_id] = {
+            "token": clean_tok,
+            "expires_at": now_mono + _EXCHANGE_CODE_TTL_SEC,
+        }
+    return code_id
+
+
+def _consume_exchange_code(exchange_code: str) -> str:
+    clean_code = str(exchange_code or "").strip()
+    if not clean_code or len(clean_code) > 128:
+        return ""
+    now_mono = time.monotonic()
+    with _SESSION_LOCK:
+        _prune_sessions_unlocked(now_mono)
+        rec = _AUTH_EXCHANGE_CODES.pop(clean_code, None)
+        if not rec or now_mono >= float(rec.get("expires_at", 0.0)):
+            return ""
+        return str(rec.get("token") or "").strip()
+
+
+def _get_endpoint_semaphore(name: str, limit: int) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    key = (name, id(loop))
+    sem = _CONCURRENCY_SEM_BY_LOOP.get(key)
+    if sem is None:
+        stale_keys = [k for k in _CONCURRENCY_SEM_BY_LOOP if k[0] == name and k[1] != id(loop)]
+        for sk in stale_keys:
+            _CONCURRENCY_SEM_BY_LOOP.pop(sk, None)
+        sem = asyncio.Semaphore(limit)
+        _CONCURRENCY_SEM_BY_LOOP[key] = sem
+    return sem
+
+
+def _get_client_ip(request: Request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        first_ip = xff.split(",")[0].strip()
+        if first_ip:
+            return first_ip[:64]
+    x_real = (request.headers.get("x-real-ip") or "").strip()
+    if x_real:
+        return x_real[:64]
+    if request.client and request.client.host:
+        return str(request.client.host)[:64]
+    return "unknown"
+
+
+def _check_rate_limit(bucket: str, actor_key: str, max_requests: int, window_sec: float) -> Optional[int]:
+    now_mono = time.monotonic()
+    cutoff = now_mono - window_sec
+    key = (bucket, actor_key)
+    with _RATE_LIMIT_LOCK:
+        dq = _RATE_LIMIT_BUCKETS.pop(key, None)
+        if dq is None:
+            dq = deque()
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= max_requests:
+            _RATE_LIMIT_BUCKETS[key] = dq
+            retry_after = max(1, int(math.ceil((dq[0] + window_sec) - now_mono)))
+            return retry_after
+        dq.append(now_mono)
+        _RATE_LIMIT_BUCKETS[key] = dq
+        while len(_RATE_LIMIT_BUCKETS) > _MAX_RATE_LIMIT_BUCKETS:
+            oldest_k = next(iter(_RATE_LIMIT_BUCKETS))
+            _RATE_LIMIT_BUCKETS.pop(oldest_k, None)
+    return None
+
+
+def _extract_request_session_or_token(
+    x_upstox_token: Optional[str] = None,
+    x_upstox_session: Optional[str] = None,
+    authorization: Optional[str] = None,
+    cookie_session: Optional[str] = None,
+) -> Optional[str]:
+    for cand in (x_upstox_token, x_upstox_session, authorization, cookie_session):
+        if cand and str(cand).strip():
+            return str(cand).strip()
+    return None
+
+
+def _is_sensitive_cache_path(path: str) -> bool:
+    return path.startswith("/api/auth") or path in (
+        "/api/option-chain",
+        "/api/candles",
+        "/api/scanner/run",
+        "/api/expiries",
+        "/api/oi-alerts",
+        "/health",
+    )
+
+
+def _apply_security_headers(response: Any, path: str = "") -> None:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if _is_sensitive_cache_path(path):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+
+
+class _UpstreamHTTPException(HTTPException):
+    def __init__(self, status_code: int, detail: str, raw_hint: str = ""):
+        super().__init__(status_code=status_code, detail=detail)
+        self.raw_hint = raw_hint
+
 
 app = FastAPI(title="OPTION CHALISA Live Backend + OI Alert Engine + Scanner")
+
+
+@app.middleware("http")
+async def security_and_rate_limit_middleware(request: Request, call_next: Any):
+    path = request.url.path.rstrip("/") or "/"
+    raw_auth_cand = _extract_request_session_or_token(
+        x_upstox_token=request.headers.get("x-upstox-token"),
+        x_upstox_session=request.headers.get("x-upstox-session"),
+        authorization=request.headers.get("authorization"),
+        cookie_session=request.cookies.get(_SESSION_COOKIE_NAME),
+    )
+    resolved_tok = resolve_effective_upstox_token(raw_auth_cand) if raw_auth_cand else ""
+    explicit_session_rejected = bool(raw_auth_cand and not resolved_tok)
+    ctx_reset = _UPSTOX_TOKEN_CTX.set(resolved_tok or None)
+    invalid_ctx_reset = _UPSTOX_SESSION_INVALID_CTX.set(explicit_session_rejected)
+
+    try:
+        rule = _RATE_LIMIT_WINDOW_RULES.get(path)
+        if rule is not None and request.method != "OPTIONS":
+            max_reqs, window_sec = rule
+            client_ip = _get_client_ip(request)
+            actor_key = f"{client_ip}:{_token_fingerprint(resolved_tok)}"
+            retry_after = _check_rate_limit(path, actor_key, max_reqs, window_sec)
+            if retry_after is not None:
+                resp_429 = JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many requests. Please slow down and try again shortly."},
+                    headers={"Retry-After": str(retry_after)},
+                )
+                _apply_security_headers(resp_429, path)
+                return resp_429
+
+        response = await call_next(request)
+        _apply_security_headers(response, path)
+        return response
+    finally:
+        _UPSTOX_SESSION_INVALID_CTX.reset(invalid_ctx_reset)
+        _UPSTOX_TOKEN_CTX.reset(ctx_reset)
+
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_credentials="*" not in ALLOWED_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=[
+        "Accept",
+        "Authorization",
+        "Content-Type",
+        "X-Upstox-Token",
+        "X-Upstox-Session",
+    ],
 )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    print(f"[UNHANDLED_SERVER_ERR] path={request.url.path} err_type={type(exc).__name__}")
+    resp = JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"},
+    )
+    _apply_security_headers(resp, request.url.path)
+    return resp
+
+
+@app.exception_handler(HTTPException)
+async def _http_exception_handler(request: Request, exc: HTTPException):
+    status = int(exc.status_code)
+    safe_map = {
+        401: "Authentication required or session expired",
+        403: "Access forbidden",
+        429: "Too many requests. Please try again later.",
+        500: "Internal server error",
+        502: "Upstream market data error",
+        503: "Service temporarily unavailable",
+        504: "Upstream request timed out",
+    }
+    detail = safe_map.get(status)
+    if detail is None:
+        raw_detail = str(exc.detail or "Request failed")
+        if any(marker in raw_detail for marker in ("/", "\\", "Traceback", "File \"")):
+            detail = "Invalid request parameters"
+        else:
+            detail = raw_detail[:240]
+    headers = dict(getattr(exc, "headers", None) or {})
+    resp = JSONResponse(status_code=status, content={"detail": detail}, headers=headers)
+    _apply_security_headers(resp, request.url.path)
+    return resp
 async def _preload_bhavcopy_on_startup() -> None:
     try:
         now_local = datetime.now(IST) if "IST" in globals() else datetime.now()
@@ -483,9 +855,15 @@ ALERT_CLIENTS: Set[WebSocket] = set()
 # --- Scanner & Candle Cache + Upstox Rate Limit Guard ---
 SCANNER_CACHE: Dict[Tuple[str, str, str], Tuple[float, List[Dict[str, Any]]]] = {}
 SCANNER_CACHE_TTL_SEC = 120.0
-SCANNER_CONCURRENCY = 6
-SCANNER_BATCH_SIZE = 18
+SCANNER_CONCURRENCY = 8
+SCANNER_BATCH_SIZE = 20
 SCANNER_RUN_TIMEOUT_SEC = 45.0
+SCANNER_MAX_CONCURRENT_RUNS = max(
+    4, min(24, int(os.getenv("SCANNER_MAX_CONCURRENT_RUNS", "12") or 12))
+)
+SCANNER_QUEUE_TIMEOUT_SEC = 3.0
+_MAX_SCANNER_INFLIGHT = 256
+_SCANNER_INFLIGHT_BY_LOOP: Dict[int, Dict[str, asyncio.Future]] = {}
 _ACTIVE_SCANNER_RUNS = 0
 
 CANDLE_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
@@ -494,7 +872,11 @@ _CANDLE_INFLIGHT: Dict[str, asyncio.Future] = {}
 FREE_CANDLE_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 FREE_SCANNER_CACHE: Dict[Tuple[str, str], Tuple[float, List[Dict[str, Any]]]] = {}
 _FREE_CANDLE_INFLIGHT: Dict[str, asyncio.Future] = {}
-MAX_CANDLE_CACHE_ENTRIES = 2500
+MAX_CANDLE_CACHE_ENTRIES = 4000
+MAX_CANDLE_API_RESPONSE_CACHE_ENTRIES = 3000
+MAX_FREE_CANDLE_CACHE_ENTRIES = 1500
+MAX_SCANNER_CACHE_ENTRIES = 4000
+MAX_FREE_SCANNER_CACHE_ENTRIES = 1500
 
 UPSTOX_GLOBAL_CONCURRENCY = 6
 WARMUP_CONCURRENCY = 2
@@ -504,6 +886,25 @@ _UPSTOX_LAST_REQ_TS = 0.0
 _UPSTOX_COOLDOWN_UNTIL = 0.0
 _UPSTOX_SYNC_PRIMITIVES: Dict[int, Tuple[asyncio.Semaphore, asyncio.Lock]] = {}
 _YFINANCE_SEMAPHORE_BY_LOOP: Dict[int, asyncio.Semaphore] = {}
+
+
+def _consume_future_exception(fut: asyncio.Future) -> None:
+    if not fut.cancelled():
+        try:
+            fut.exception()
+        except Exception:
+            pass
+
+
+def _get_scanner_inflight_map() -> Dict[str, asyncio.Future]:
+    loop = asyncio.get_running_loop()
+    loop_id = id(loop)
+    inflight_map = _SCANNER_INFLIGHT_BY_LOOP.get(loop_id)
+    if inflight_map is None:
+        _SCANNER_INFLIGHT_BY_LOOP.clear()
+        inflight_map = {}
+        _SCANNER_INFLIGHT_BY_LOOP[loop_id] = inflight_map
+    return inflight_map
 
 
 def _get_upstox_rate_guards() -> Tuple[asyncio.Semaphore, asyncio.Lock]:
@@ -529,17 +930,46 @@ def _get_candle_cache_ttl(norm_iv: str) -> float:
     return 120.0
 
 
-def _prune_cache_if_needed(cache_dict: Dict[Any, Tuple[float, Any]], ttl_default: float = 120.0) -> None:
-    if len(cache_dict) <= MAX_CANDLE_CACHE_ENTRIES:
+def _prune_cache_if_needed(
+    cache_dict: Dict[Any, Tuple[float, Any]],
+    ttl_default: float = 120.0,
+    max_entries: int = MAX_CANDLE_CACHE_ENTRIES,
+) -> None:
+    if not cache_dict:
         return
     now_ts = time.monotonic()
+    # O(1) lazy eviction of expired entries at the head on every write
+    head_swept = 0
+    while cache_dict and head_swept < 16:
+        first_k, (first_ts, _) = next(iter(cache_dict.items()))
+        if (now_ts - first_ts) > ttl_default:
+            cache_dict.pop(first_k, None)
+            head_swept += 1
+        else:
+            break
+
+    if len(cache_dict) <= max_entries:
+        return
+
     expired = [k for k, (ts, _) in cache_dict.items() if (now_ts - ts) > ttl_default]
     for k in expired:
         cache_dict.pop(k, None)
-    if len(cache_dict) > MAX_CANDLE_CACHE_ENTRIES:
-        oldest = sorted(cache_dict.items(), key=lambda kv: kv[1][0])
-        for k, _ in oldest[: len(cache_dict) - MAX_CANDLE_CACHE_ENTRIES]:
-            cache_dict.pop(k, None)
+    while len(cache_dict) > max_entries:
+        oldest_k = next(iter(cache_dict))
+        cache_dict.pop(oldest_k, None)
+
+
+def _set_bounded_cache(
+    cache_dict: Dict[Any, Tuple[float, Any]],
+    key: Any,
+    ts: float,
+    value: Any,
+    ttl_default: float = 120.0,
+    max_entries: int = MAX_CANDLE_CACHE_ENTRIES,
+) -> None:
+    cache_dict.pop(key, None)
+    cache_dict[key] = (ts, value)
+    _prune_cache_if_needed(cache_dict, ttl_default=ttl_default, max_entries=max_entries)
 
 
 async def get_http_client() -> httpx.AsyncClient:
@@ -843,20 +1273,122 @@ def is_market_open(now_ist: Optional[datetime] = None) -> bool:
     return MARKET_OPEN_TIME <= curr_t <= MARKET_CLOSE_TIME
 
 
+_SYMBOL_INPUT_RE = re.compile(r"^[A-Za-z0-9_.\-&|^ ]{1,64}$")
+_EXPIRY_INPUT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_STATE_INPUT_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,256}$")
+_INSTRUMENT_KEY_INPUT_RE = re.compile(r"^[A-Za-z0-9_ |:-]{3,80}$")
+_VALID_NORMALIZED_INTERVALS: Set[str] = {
+    "1m", "3m", "5m", "15m", "30m", "1H", "2H", "4H", "1D", "1W", "1M"
+}
+_VALID_INSTRUMENTS: Set[str] = {"SPOT", "FUT", "CE", "PE", "OPT", "OPTION"}
+
+
+def _validate_symbol_input(symbol: str) -> str:
+    clean = str(symbol or "").strip()
+    if not clean or len(clean) > 64 or not _SYMBOL_INPUT_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid symbol format")
+    return clean.upper()
+
+
+def _validate_expiry_input(expiry: Optional[str]) -> Optional[str]:
+    if expiry is None:
+        return None
+    clean = str(expiry).strip()
+    if not clean:
+        return None
+    if len(clean) > 20 or not _EXPIRY_INPUT_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid expiry format; expected YYYY-MM-DD")
+    try:
+        datetime.strptime(clean, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid expiry date")
+    return clean
+
+
+def _validate_interval_input(interval: str) -> str:
+    clean = str(interval or "").strip()
+    if not clean or len(clean) > 16:
+        raise HTTPException(status_code=400, detail="Invalid candle interval")
+    norm = _normalize_candle_interval(clean)
+    if norm not in _VALID_NORMALIZED_INTERVALS:
+        raise HTTPException(status_code=400, detail="Unsupported candle interval")
+    return clean
+
+
+def _validate_instrument_input(instrument: str) -> str:
+    clean = str(instrument or "SPOT").strip().upper()
+    if not clean or len(clean) > 16 or clean not in _VALID_INSTRUMENTS:
+        raise HTTPException(status_code=400, detail="Invalid instrument parameter")
+    return clean
+
+
+def _validate_strike_input(strike: Optional[float]) -> Optional[float]:
+    if strike is None:
+        return None
+    try:
+        val = float(strike)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid strike value")
+    if math.isnan(val) or math.isinf(val) or val <= 0 or val > 1_000_000:
+        raise HTTPException(status_code=400, detail="Strike value out of range")
+    return val
+
+
+def _validate_state_input(state: Optional[str]) -> Optional[str]:
+    if state is None:
+        return None
+    clean = str(state).strip()
+    if not clean:
+        return None
+    if len(clean) > 256 or not _STATE_INPUT_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid OAuth state parameter")
+    return clean
+
+
+def _validate_instrument_key_input(instrument_key: Optional[str]) -> str:
+    if instrument_key is None:
+        return ""
+    clean = str(instrument_key).strip()
+    if not clean:
+        return ""
+    if len(clean) > 80 or "|" not in clean or not _INSTRUMENT_KEY_INPUT_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid instrument_key format")
+    return clean
+
+
+def _sanitize_bearer_token(raw: str) -> str:
+    tok = str(raw or "").strip()
+    if not tok or len(tok) > 4096:
+        return ""
+    if re.search(r"[\s\x00-\x1f\x7f]", tok):
+        return ""
+    return tok
+
+
 def resolve_effective_upstox_token(header_token: Optional[str] = None) -> str:
     if header_token and str(header_token).strip():
         tok = str(header_token).strip()
         if tok.lower().startswith("bearer "):
             tok = tok[7:].strip()
-        if tok:
-            return tok
+        tok = _sanitize_bearer_token(tok)
+        if not tok:
+            return ""
+        if tok.startswith("oc_sess_"):
+            return _resolve_session_token(tok)
+        return tok
     ctx_tok = _UPSTOX_TOKEN_CTX.get()
     if ctx_tok and str(ctx_tok).strip():
         tok = str(ctx_tok).strip()
         if tok.lower().startswith("bearer "):
             tok = tok[7:].strip()
-        if tok:
-            return tok
+        tok = _sanitize_bearer_token(tok)
+        if not tok:
+            return ""
+        if tok.startswith("oc_sess_"):
+            return _resolve_session_token(tok)
+        return tok
+    if _UPSTOX_SESSION_INVALID_CTX.get():
+        return ""
     return os.getenv("UPSTOX_ACCESS_TOKEN", "").strip() or UPSTOX_ACCESS_TOKEN
 
 
@@ -873,7 +1405,7 @@ def get_auth_headers(explicit_token: Optional[str] = None) -> Dict[str, str]:
         print("[UPSTOX_AUTH_ERROR] Upstox access token is missing or empty")
         raise HTTPException(
             status_code=401,
-            detail="Upstox access token is missing (connect Upstox OAuth or configure UPSTOX_ACCESS_TOKEN)",
+            detail="Authentication required",
         )
     return {
         "Accept": "application/json",
@@ -938,13 +1470,13 @@ async def fetch_upstox_get(
                         else None
                     )
                     if not candles_data:
-                        short_body = (resp.text or "").strip().replace("\n", " ")[:400]
+                        short_body = _redact_sensitive_text((resp.text or "").strip().replace("\n", " ")[:240])
                         print(
-                            f"[UPSTOX_EMPTY_CANDLES] url={url} status={resp.status_code} body={short_body}"
+                            f"[UPSTOX_EMPTY_CANDLES] path={path.split('?')[0]} status={resp.status_code} body={short_body}"
                         )
                 return payload
 
-            short_body = (resp.text or "").strip().replace("\n", " ")[:400]
+            short_body = _redact_sensitive_text((resp.text or "").strip().replace("\n", " ")[:300])
             body_lower = short_body.lower()
             is_rate_limited = resp.status_code == 429 or (
                 resp.status_code in (403, 503)
@@ -955,7 +1487,7 @@ async def fetch_upstox_get(
                 )
             )
             print(
-                f"[UPSTOX_NON_200] url={url} status={resp.status_code} attempt={attempt + 1} body={short_body}"
+                f"[UPSTOX_NON_200] path={path.split('?')[0]} status={resp.status_code} attempt={attempt + 1}"
             )
             if is_rate_limited and attempt < len(_UPSTOX_RATE_LIMIT_BACKOFFS):
                 delay = _UPSTOX_RATE_LIMIT_BACKOFFS[attempt]
@@ -963,7 +1495,7 @@ async def fetch_upstox_get(
                     _UPSTOX_COOLDOWN_UNTIL, time.monotonic() + delay
                 )
                 print(
-                    f"[UPSTOX_RATE_LIMIT_BACKOFF] url={url} status={resp.status_code} retry_in={delay:.1f}s attempt={attempt + 1}"
+                    f"[UPSTOX_RATE_LIMIT_BACKOFF] path={path.split('?')[0]} status={resp.status_code} retry_in={delay:.1f}s attempt={attempt + 1}"
                 )
                 await asyncio.sleep(delay)
                 continue
@@ -973,27 +1505,38 @@ async def fetch_upstox_get(
                 await asyncio.sleep(delay)
                 continue
 
-            raise HTTPException(
+            safe_detail_map = {
+                400: "Invalid market data request",
+                401: "Authentication failed",
+                403: "Upstream rate limit or access denied" if is_rate_limited else "Access forbidden",
+                404: "Market data or contract not found",
+                429: "Upstream market data rate limit exceeded",
+                502: "Upstream market data error",
+                503: "Upstream market data service unavailable",
+                504: "Upstream request timed out",
+            }
+            raise _UpstreamHTTPException(
                 status_code=resp.status_code,
-                detail=f"Upstox API error ({resp.status_code}): {short_body}",
+                detail=safe_detail_map.get(resp.status_code, "Upstream market data request failed"),
+                raw_hint=short_body,
             )
         except httpx.TimeoutException as exc:
             last_err = exc
-            print(f"[UPSTOX_TIMEOUT] url={url} attempt={attempt + 1} err={repr(exc)}")
+            print(f"[UPSTOX_TIMEOUT] path={path.split('?')[0]} attempt={attempt + 1}")
             if attempt < 3:
                 await asyncio.sleep(0.5 * (attempt + 1))
                 continue
-            raise
+            raise HTTPException(status_code=504, detail="Upstream request timed out")
         except HTTPException:
             raise
         except Exception as exc:
             last_err = exc
-            print(f"[UPSTOX_REQUEST_ERR] url={url} attempt={attempt + 1} err={repr(exc)}")
+            print(f"[UPSTOX_REQUEST_ERR] path={path.split('?')[0]} attempt={attempt + 1} type={type(exc).__name__}")
             raise
 
     if last_err:
-        raise last_err
-    raise HTTPException(status_code=504, detail="Upstox request failed after retries")
+        raise HTTPException(status_code=502, detail="Upstream market data request failed")
+    raise HTTPException(status_code=504, detail="Upstream request timed out")
 
 
 async def resolve_symbol_expiries(
@@ -1007,7 +1550,7 @@ async def resolve_symbol_expiries(
     if not expiries:
         raise HTTPException(
             status_code=404,
-            detail=f"No active option expiries found for {instrument_key}",
+            detail="No active option expiries found for requested symbol",
         )
 
     if requested_expiry and requested_expiry in expiries:
@@ -1172,7 +1715,7 @@ async def fetch_live_india_vix(client: Optional[httpx.AsyncClient]) -> Dict[str,
                 )
             if resp.status_code == 200:
                 return resp.json()
-            short_body = (resp.text or "").strip().replace("\n", " ")[:300]
+            short_body = _redact_sensitive_text((resp.text or "").strip().replace("\n", " ")[:300])
             body_lower = short_body.lower()
             is_rate_limited = resp.status_code == 429 or (
                 resp.status_code in (403, 503)
@@ -1183,7 +1726,7 @@ async def fetch_live_india_vix(client: Optional[httpx.AsyncClient]) -> Dict[str,
                 )
             )
             print(
-                f"[INDIA_VIX_NON_200] url={url} status={resp.status_code} attempt={attempt + 1} body={short_body}"
+                f"[INDIA_VIX_NON_200] path={path} status={resp.status_code} attempt={attempt + 1}"
             )
             if is_rate_limited and attempt < len(_UPSTOX_RATE_LIMIT_BACKOFFS):
                 delay = _UPSTOX_RATE_LIMIT_BACKOFFS[attempt]
@@ -1191,7 +1734,7 @@ async def fetch_live_india_vix(client: Optional[httpx.AsyncClient]) -> Dict[str,
                     _UPSTOX_COOLDOWN_UNTIL, time.monotonic() + delay
                 )
                 print(
-                    f"[INDIA_VIX_RATE_LIMIT_BACKOFF] url={url} status={resp.status_code} retry_in={delay:.1f}s attempt={attempt + 1}"
+                    f"[INDIA_VIX_RATE_LIMIT_BACKOFF] path={path} status={resp.status_code} retry_in={delay:.1f}s attempt={attempt + 1}"
                 )
                 await asyncio.sleep(delay)
                 continue
@@ -3278,9 +3821,10 @@ async def on_shutdown() -> None:
 @app.get("/health")
 def health_check(
     x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+    x_upstox_session: Optional[str] = Header(default=None, alias="X-Upstox-Session"),
 ):
     now_ist = datetime.now(IST)
-    token_present = bool(resolve_effective_upstox_token(x_upstox_token))
+    token_present = bool(resolve_effective_upstox_token(x_upstox_token or x_upstox_session))
     oauth_configured = bool(
         os.getenv("UPSTOX_API_KEY", "").strip()
         and os.getenv("UPSTOX_API_SECRET", "").strip()
@@ -3305,23 +3849,24 @@ def upstox_oauth_login(
     state: Optional[str] = Query(None),
     redirect: bool = Query(False),
 ):
+    validated_state = _validate_state_input(state)
     api_key = os.getenv("UPSTOX_API_KEY", "").strip()
     redirect_uri = os.getenv("UPSTOX_REDIRECT_URI", "").strip()
     if not api_key or not redirect_uri:
         raise HTTPException(
             status_code=500,
-            detail="UPSTOX_API_KEY and UPSTOX_REDIRECT_URI must be configured in environment variables",
+            detail="OAuth configuration is unavailable",
         )
     params: Dict[str, str] = {
         "response_type": "code",
         "client_id": api_key,
         "redirect_uri": redirect_uri,
     }
-    if state and str(state).strip():
-        params["state"] = str(state).strip()
+    if validated_state:
+        params["state"] = validated_state
     auth_url = f"{UPSTOX_OAUTH_DIALOG_URL}?{urlencode(params)}"
     if redirect:
-        return RedirectResponse(url=auth_url, status_code=302)
+        return RedirectResponse(url=auth_url, status_code=302, headers={"Cache-Control": "no-store"})
     return {
         "auth_url": auth_url,
         "redirect_uri": redirect_uri,
@@ -3335,20 +3880,30 @@ async def upstox_oauth_callback(
     error_description: Optional[str] = Query(None),
     state: Optional[str] = Query(None),
 ):
-    frontend_url = (
-        os.getenv("FRONTEND_URL", "http://localhost:3000").strip().rstrip("/")
-        or "http://localhost:3000"
-    )
+    frontend_url = _resolve_frontend_url()
+    validated_state: Optional[str] = None
+    try:
+        validated_state = _validate_state_input(state)
+    except HTTPException:
+        return RedirectResponse(
+            url=f"{frontend_url}/#upstox_auth_error={quote('Invalid OAuth state parameter', safe='')}",
+            status_code=302,
+            headers={"Cache-Control": "no-store"},
+        )
+
     if error:
-        err_msg = str(error_description or error).strip()
+        err_msg = str(error_description or error).strip()[:160]
         return RedirectResponse(
             url=f"{frontend_url}/#upstox_auth_error={quote(err_msg, safe='')}",
             status_code=302,
+            headers={"Cache-Control": "no-store"},
         )
-    if not code or not str(code).strip():
+    clean_code = str(code or "").strip()
+    if not clean_code or len(clean_code) > 512:
         return RedirectResponse(
-            url=f"{frontend_url}/#upstox_auth_error={quote('Missing authorization code', safe='')}",
+            url=f"{frontend_url}/#upstox_auth_error={quote('Invalid or missing authorization code', safe='')}",
             status_code=302,
+            headers={"Cache-Control": "no-store"},
         )
 
     api_key = os.getenv("UPSTOX_API_KEY", "").strip()
@@ -3357,7 +3912,7 @@ async def upstox_oauth_callback(
     if not api_key or not api_secret or not redirect_uri:
         raise HTTPException(
             status_code=500,
-            detail="UPSTOX_API_KEY, UPSTOX_API_SECRET, and UPSTOX_REDIRECT_URI must be configured",
+            detail="OAuth configuration is unavailable",
         )
 
     try:
@@ -3369,7 +3924,7 @@ async def upstox_oauth_callback(
                 "Content-Type": "application/x-www-form-urlencoded",
             },
             data={
-                "code": str(code).strip(),
+                "code": clean_code,
                 "client_id": api_key,
                 "client_secret": api_secret,
                 "redirect_uri": redirect_uri,
@@ -3378,10 +3933,11 @@ async def upstox_oauth_callback(
             timeout=22.0,
         )
     except Exception as exc:
-        print(f"[UPSTOX_OAUTH_CALLBACK_NET_ERR] err={repr(exc)}")
+        print(f"[UPSTOX_OAUTH_CALLBACK_NET_ERR] type={type(exc).__name__}")
         return RedirectResponse(
             url=f"{frontend_url}/#upstox_auth_error={quote('Failed to reach Upstox token endpoint', safe='')}",
             status_code=302,
+            headers={"Cache-Control": "no-store"},
         )
 
     if token_resp.status_code != 200:
@@ -3389,6 +3945,7 @@ async def upstox_oauth_callback(
         return RedirectResponse(
             url=f"{frontend_url}/#upstox_auth_error={quote(f'Upstox token exchange failed ({token_resp.status_code})', safe='')}",
             status_code=302,
+            headers={"Cache-Control": "no-store"},
         )
 
     try:
@@ -3401,12 +3958,96 @@ async def upstox_oauth_callback(
         return RedirectResponse(
             url=f"{frontend_url}/#upstox_auth_error={quote('Upstox did not return an access token', safe='')}",
             status_code=302,
+            headers={"Cache-Control": "no-store"},
         )
 
-    fragment = f"upstox_token={quote(access_token, safe='')}"
-    if state and str(state).strip():
-        fragment += f"&state={quote(str(state).strip(), safe='')}"
-    return RedirectResponse(url=f"{frontend_url}/#{fragment}", status_code=302)
+    exchange_code = _issue_exchange_code(access_token)
+    fragment = f"upstox_code={quote(exchange_code, safe='')}"
+    if validated_state:
+        fragment += f"&state={quote(validated_state, safe='')}"
+    return RedirectResponse(
+        url=f"{frontend_url}/#{fragment}",
+        status_code=302,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+class SessionExchangeRequest(BaseModel):
+    code: Optional[str] = Field(None, max_length=128)
+    token: Optional[str] = Field(None, max_length=4096)
+
+
+@app.post("/api/auth/session/exchange")
+def exchange_auth_session(req: SessionExchangeRequest):
+    access_token = ""
+    if req.code and str(req.code).strip():
+        access_token = _consume_exchange_code(str(req.code).strip())
+        if not access_token:
+            raise HTTPException(status_code=401, detail="Invalid or expired authorization exchange code")
+    elif req.token and str(req.token).strip():
+        tok_raw = str(req.token).strip()
+        if tok_raw.lower().startswith("bearer "):
+            tok_raw = tok_raw[7:].strip()
+        tok_raw = _sanitize_bearer_token(tok_raw)
+        if not tok_raw:
+            raise HTTPException(status_code=400, detail="Invalid token format")
+        if tok_raw.startswith("oc_sess_"):
+            access_token = _resolve_session_token(tok_raw)
+            if not access_token:
+                raise HTTPException(status_code=401, detail="Invalid or expired session")
+        else:
+            access_token = tok_raw
+    else:
+        raise HTTPException(status_code=400, detail="Missing exchange code or token")
+
+    session_id, expires_in = _create_user_session(access_token)
+    resp = JSONResponse(
+        status_code=200,
+        content={
+            "session_id": session_id,
+            "token_type": "Session",
+            "expires_in": expires_in,
+        },
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+    resp.set_cookie(
+        key=_SESSION_COOKIE_NAME,
+        value=session_id,
+        max_age=expires_in,
+        httponly=True,
+        secure=True,
+        samesite="none",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def logout_auth_session(
+    request: Request,
+    x_upstox_session: Optional[str] = Header(default=None, alias="X-Upstox-Session"),
+    x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+):
+    revoked = False
+    for cand in (
+        x_upstox_session,
+        x_upstox_token,
+        request.headers.get("authorization"),
+        request.cookies.get(_SESSION_COOKIE_NAME),
+    ):
+        if cand and str(cand).strip():
+            clean = str(cand).strip()
+            if clean.lower().startswith("bearer "):
+                clean = clean[7:].strip()
+            if _revoke_user_session(clean):
+                revoked = True
+    resp = JSONResponse(
+        status_code=200,
+        content={"status": "ok", "revoked": revoked},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+    resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/", samesite="none", secure=True)
+    return resp
 
 
 @app.get("/api/symbols")
@@ -3437,13 +4078,15 @@ async def get_fno_stocks(force: bool = Query(False)):
 async def get_expiries(
     symbol: str = Query("NIFTY"),
     x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+    x_upstox_session: Optional[str] = Header(default=None, alias="X-Upstox-Session"),
 ):
-    effective_tok = resolve_effective_upstox_token(x_upstox_token)
+    clean_symbol = _validate_symbol_input(symbol)
+    effective_tok = resolve_effective_upstox_token(x_upstox_token or x_upstox_session)
     ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
     try:
-        meta = resolve_symbol(symbol)
+        meta = resolve_symbol(clean_symbol)
         if not effective_tok:
-            exps = _get_default_expiries(symbol=symbol, meta=meta)
+            exps = _get_default_expiries(symbol=clean_symbol, meta=meta)
             return {
                 "symbol": meta["symbol"],
                 "expiry": exps[0],
@@ -3463,7 +4106,7 @@ async def get_expiries(
             }
         except Exception as exc:
             if _is_auth_error(exc):
-                exps = _get_default_expiries(symbol=symbol, meta=meta)
+                exps = _get_default_expiries(symbol=clean_symbol, meta=meta)
                 return {
                     "symbol": meta["symbol"],
                     "expiry": exps[0],
@@ -3482,12 +4125,13 @@ def get_oi_alerts(
     max_drop: int = Query(10_000_000, ge=100_000),
     symbol: Optional[str] = Query(None),
 ):
+    clean_symbol = _validate_symbol_input(symbol) if (symbol and str(symbol).strip()) else None
     items = list(OI_HISTORY)
     filtered = [
         a
         for a in items
         if min_drop <= a["oi_drop"] <= max_drop
-        and (not symbol or a["symbol"] == symbol.upper().strip())
+        and (not clean_symbol or a["symbol"] == clean_symbol)
     ]
     return {
         "min_drop": min_drop,
@@ -3498,8 +4142,21 @@ def get_oi_alerts(
     }
 
 
+def _is_ws_origin_allowed(websocket: WebSocket) -> bool:
+    origin = (websocket.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        return True
+    return origin in ALLOWED_ORIGINS
+
+
 @app.websocket("/ws/oi-alerts")
 async def ws_oi_alerts(websocket: WebSocket):
+    if not _is_ws_origin_allowed(websocket):
+        await websocket.close(code=1008)
+        return
+    if len(ALERT_CLIENTS) >= MAX_OI_ALERT_WS_CLIENTS:
+        await websocket.close(code=1013)
+        return
     await websocket.accept()
     ALERT_CLIENTS.add(websocket)
     try:
@@ -3511,10 +4168,15 @@ async def ws_oi_alerts(websocket: WebSocket):
             }
         )
         while True:
-            await websocket.receive_text()
+            msg = await websocket.receive_text()
+            if len(msg.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+                await websocket.close(code=1009)
+                break
     except WebSocketDisconnect:
-        ALERT_CLIENTS.discard(websocket)
+        pass
     except Exception:
+        pass
+    finally:
         ALERT_CLIENTS.discard(websocket)
 
 
@@ -3523,45 +4185,80 @@ async def ws_option_chain(
     websocket: WebSocket,
     symbol: str = Query("NIFTY"),
     expiry: Optional[str] = Query(None),
-    token: Optional[str] = Query(None),
 ):
-    await websocket.accept()
-    curr_symbol = symbol
-    curr_expiry = expiry
-    curr_token = (
-        token
-        or websocket.headers.get("x-upstox-token")
-        or websocket.headers.get("X-Upstox-Token")
-        or ""
-    ).strip()
-
-    # Wait briefly for initial AUTH_SUBSCRIBE frame so per-user token is captured before first fetch
-    try:
-        init_msg = await asyncio.wait_for(websocket.receive_text(), timeout=0.6)
-        if init_msg:
-            parsed_init = json.loads(init_msg)
-            if isinstance(parsed_init, dict):
-                if parsed_init.get("symbol"):
-                    curr_symbol = str(parsed_init["symbol"]).strip()
-                if "expiry" in parsed_init:
-                    curr_expiry = parsed_init["expiry"]
-                if isinstance(parsed_init.get("token"), str) and parsed_init["token"].strip():
-                    curr_token = parsed_init["token"].strip()
-    except asyncio.TimeoutError:
-        pass
-    except WebSocketDisconnect:
+    if not _is_ws_origin_allowed(websocket):
+        await websocket.close(code=1008)
         return
-    except Exception:
-        pass
+    if "token" in websocket.query_params:
+        await websocket.close(code=1008)
+        return
+    if len(OPTION_CHAIN_CLIENTS) >= MAX_OPTION_CHAIN_WS_CLIENTS:
+        await websocket.close(code=1013)
+        return
 
     try:
+        curr_symbol = _validate_symbol_input(symbol)
+        curr_expiry = _validate_expiry_input(expiry)
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    OPTION_CHAIN_CLIENTS.add(websocket)
+    try:
+        curr_token = (
+            websocket.headers.get("x-upstox-session")
+            or websocket.headers.get("X-Upstox-Session")
+            or websocket.headers.get("x-upstox-token")
+            or websocket.headers.get("X-Upstox-Token")
+            or websocket.headers.get("authorization")
+            or websocket.cookies.get(_SESSION_COOKIE_NAME)
+            or ""
+        ).strip()
+        session_rejected = False
+
+        def _apply_ws_frame(parsed: Any) -> bool:
+            nonlocal curr_symbol, curr_expiry, curr_token, session_rejected
+            if not isinstance(parsed, dict):
+                return True
+            if parsed.get("symbol"):
+                curr_symbol = _validate_symbol_input(str(parsed["symbol"]))
+            if "expiry" in parsed:
+                curr_expiry = _validate_expiry_input(parsed["expiry"])
+            for auth_field in ("session_id", "token"):
+                val = parsed.get(auth_field)
+                if isinstance(val, str) and val.strip():
+                    curr_token = val.strip()
+                    session_rejected = False
+                    break
+            return True
+
+        # Wait briefly for initial AUTH_SUBSCRIBE frame so per-user session/token is captured before first fetch
+        try:
+            init_msg = await asyncio.wait_for(websocket.receive_text(), timeout=0.6)
+            if init_msg:
+                if len(init_msg.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+                    await websocket.close(code=1009)
+                    return
+                _apply_ws_frame(json.loads(init_msg))
+        except asyncio.TimeoutError:
+            pass
+        except WebSocketDisconnect:
+            return
+        except HTTPException:
+            await websocket.send_json(
+                {"type": "OPTION_CHAIN_ERROR", "detail": "Invalid subscription parameters"}
+            )
+        except Exception:
+            pass
+
         while True:
-            effective_ws_tok = resolve_effective_upstox_token(curr_token or None)
+            effective_ws_tok = "" if session_rejected else resolve_effective_upstox_token(curr_token or None)
             ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_ws_tok or None)
             try:
                 if not effective_ws_tok:
                     chain_payload = await _build_free_option_chain_fallback(
-                        symbol=curr_symbol, expiry=curr_expiry, auth_fallback=False
+                        symbol=curr_symbol, expiry=curr_expiry, auth_fallback=session_rejected
                     )
                 else:
                     try:
@@ -3571,6 +4268,7 @@ async def ws_option_chain(
                     except Exception as exc:
                         if _is_auth_error(exc):
                             curr_token = ""
+                            session_rejected = True
                             chain_payload = await _build_free_option_chain_fallback(
                                 symbol=curr_symbol, expiry=curr_expiry, auth_fallback=True
                             )
@@ -3579,9 +4277,18 @@ async def ws_option_chain(
                 await websocket.send_json(
                     {"type": "OPTION_CHAIN_UPDATE", "data": chain_payload}
                 )
-            except Exception as exc:
+            except HTTPException as exc:
+                safe_msg = (
+                    str(exc.detail)
+                    if exc.status_code == 400
+                    else "Unable to fetch option chain update"
+                )
                 await websocket.send_json(
-                    {"type": "OPTION_CHAIN_ERROR", "detail": str(exc)}
+                    {"type": "OPTION_CHAIN_ERROR", "detail": safe_msg}
+                )
+            except Exception:
+                await websocket.send_json(
+                    {"type": "OPTION_CHAIN_ERROR", "detail": "Unable to fetch option chain update"}
                 )
             finally:
                 _UPSTOX_TOKEN_CTX.reset(ctx_reset)
@@ -3589,20 +4296,24 @@ async def ws_option_chain(
             try:
                 msg = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
                 if msg:
-                    parsed = json.loads(msg)
-                    if isinstance(parsed, dict):
-                        if parsed.get("symbol"):
-                            curr_symbol = str(parsed["symbol"]).strip()
-                        if "expiry" in parsed:
-                            curr_expiry = parsed["expiry"]
-                        if isinstance(parsed.get("token"), str) and parsed["token"].strip():
-                            curr_token = parsed["token"].strip()
+                    if len(msg.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+                        await websocket.close(code=1009)
+                        break
+                    _apply_ws_frame(json.loads(msg))
             except asyncio.TimeoutError:
+                pass
+            except HTTPException:
+                await websocket.send_json(
+                    {"type": "OPTION_CHAIN_ERROR", "detail": "Invalid subscription parameters"}
+                )
+            except json.JSONDecodeError:
                 pass
     except WebSocketDisconnect:
         pass
     except Exception:
         pass
+    finally:
+        OPTION_CHAIN_CLIENTS.discard(websocket)
 
 
 @app.get("/api/option-chain")
@@ -3610,29 +4321,44 @@ async def get_option_chain(
     symbol: str = Query("NIFTY"),
     expiry: Optional[str] = Query(None),
     x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+    x_upstox_session: Optional[str] = Header(default=None, alias="X-Upstox-Session"),
 ):
-    effective_tok = resolve_effective_upstox_token(x_upstox_token)
+    clean_symbol = _validate_symbol_input(symbol)
+    clean_expiry = _validate_expiry_input(expiry)
+    oc_sem = _get_endpoint_semaphore("option_chain", 24)
+    try:
+        await asyncio.wait_for(oc_sem.acquire(), timeout=2.0)
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=429,
+            detail="Option chain service is busy; please retry shortly",
+            headers={"Retry-After": "2"},
+        )
+
+    effective_tok = resolve_effective_upstox_token(x_upstox_token or x_upstox_session)
     ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
     try:
         if not effective_tok:
             return await _build_free_option_chain_fallback(
-                symbol=symbol, expiry=expiry, auth_fallback=False
+                symbol=clean_symbol, expiry=clean_expiry, auth_fallback=False
             )
         try:
-            return await build_live_option_chain(symbol=symbol, expiry=expiry)
+            return await build_live_option_chain(symbol=clean_symbol, expiry=clean_expiry)
         except Exception as exc:
             if _is_auth_error(exc):
-                print(f"[OPTION_CHAIN_AUTH_FALLBACK] symbol={symbol} source=FREE_PREVIEW")
+                print(f"[OPTION_CHAIN_AUTH_FALLBACK] symbol={clean_symbol} source=FREE_PREVIEW")
                 return await _build_free_option_chain_fallback(
-                    symbol=symbol, expiry=expiry, auth_fallback=True
+                    symbol=clean_symbol, expiry=clean_expiry, auth_fallback=True
                 )
             raise
     finally:
         _UPSTOX_TOKEN_CTX.reset(ctx_reset)
+        oc_sem.release()
 
 
 def _is_invalid_key_error(exc: Exception) -> bool:
-    txt = repr(exc)
+    hint = str(getattr(exc, "raw_hint", "") or "")
+    txt = f"{hint} {repr(exc)}"
     return "UDAPI100011" in txt or "Invalid Instrument key" in txt
 
 
@@ -3653,7 +4379,8 @@ _UPSTOX_15MIN_UNSUPPORTED = False
 def _is_invalid_interval_error(exc: Exception) -> bool:
     if isinstance(exc, HTTPException) and exc.status_code == 404:
         return True
-    txt = repr(exc).lower()
+    hint = str(getattr(exc, "raw_hint", "") or "").lower()
+    txt = f"{hint} {repr(exc).lower()}"
     return (
         isinstance(exc, HTTPException)
         and exc.status_code == 400
@@ -3664,7 +4391,8 @@ def _is_invalid_interval_error(exc: Exception) -> bool:
 def _is_rate_limit_error(exc: Exception) -> bool:
     if isinstance(exc, HTTPException) and exc.status_code == 429:
         return True
-    txt = repr(exc).lower()
+    hint = str(getattr(exc, "raw_hint", "") or "").lower()
+    txt = f"{hint} {repr(exc).lower()}"
     return "429" in txt or "error 1015" in txt or "rate limit" in txt
 
 
@@ -3673,11 +4401,12 @@ def _is_auth_error(exc: Exception) -> bool:
         if exc.status_code == 401:
             return True
         if exc.status_code == 403:
-            detail_lower = str(exc.detail or "").lower()
-            if "1015" in detail_lower or "rate limit" in detail_lower:
+            hint_lower = str(getattr(exc, "raw_hint", "") or exc.detail or "").lower()
+            if "1015" in hint_lower or "rate limit" in hint_lower:
                 return False
             return True
-    txt = repr(exc).lower()
+    hint = str(getattr(exc, "raw_hint", "") or "").lower()
+    txt = f"{hint} {repr(exc).lower()}"
     if "udapi100050" in txt or "invalid token" in txt or "unauthorized" in txt:
         return True
     return False
@@ -3890,6 +4619,7 @@ async def _fetch_yfinance_candles(
 
     loop = asyncio.get_running_loop()
     inflight_fut: asyncio.Future = loop.create_future()
+    inflight_fut.add_done_callback(_consume_future_exception)
     _FREE_CANDLE_INFLIGHT[cache_key] = inflight_fut
     try:
         _sym_raw = str((meta or {}).get("symbol") or "NIFTY").strip().upper()
@@ -3924,10 +4654,22 @@ async def _fetch_yfinance_candles(
         if candles:
             now_ts = time.monotonic()
             copied = [dict(bar) for bar in candles]
-            FREE_CANDLE_CACHE[cache_key] = (now_ts, copied)
-            FREE_SCANNER_CACHE[(sym, norm_iv)] = (now_ts, [dict(bar) for bar in copied])
-            _prune_cache_if_needed(FREE_CANDLE_CACHE, ttl_default=900.0)
-            _prune_cache_if_needed(FREE_SCANNER_CACHE, ttl_default=900.0)
+            _set_bounded_cache(
+                FREE_CANDLE_CACHE,
+                cache_key,
+                now_ts,
+                copied,
+                ttl_default=900.0,
+                max_entries=MAX_FREE_CANDLE_CACHE_ENTRIES,
+            )
+            _set_bounded_cache(
+                FREE_SCANNER_CACHE,
+                (sym, norm_iv),
+                now_ts,
+                [dict(bar) for bar in copied],
+                ttl_default=SCANNER_CACHE_TTL_SEC,
+                max_entries=MAX_FREE_SCANNER_CACHE_ENTRIES,
+            )
         if not inflight_fut.done():
             inflight_fut.set_result(candles)
         return candles
@@ -3972,14 +4714,21 @@ async def _fetch_candles_for_target(
 
     loop = asyncio.get_running_loop()
     inflight_fut: asyncio.Future = loop.create_future()
+    inflight_fut.add_done_callback(_consume_future_exception)
     _CANDLE_INFLIGHT[cache_key] = inflight_fut
     try:
         candles = await _fetch_candles_for_target_uncached(
             meta, inst_label, clean_key, encoded_key, norm_iv, iv_lower
         )
         if candles:
-            CANDLE_CACHE[cache_key] = (time.monotonic(), [dict(bar) for bar in candles])
-            _prune_cache_if_needed(CANDLE_CACHE, ttl_default=900.0)
+            _set_bounded_cache(
+                CANDLE_CACHE,
+                cache_key,
+                time.monotonic(),
+                [dict(bar) for bar in candles],
+                ttl_default=900.0,
+                max_entries=MAX_CANDLE_CACHE_ENTRIES,
+            )
         if not inflight_fut.done():
             inflight_fut.set_result(candles)
         return candles
@@ -4523,18 +5272,33 @@ async def get_live_candles(
     strike: Optional[float] = Query(None),
     instrument_key: Optional[str] = Query(None),
     x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+    x_upstox_session: Optional[str] = Header(default=None, alias="X-Upstox-Session"),
 ):
-    effective_tok = resolve_effective_upstox_token(x_upstox_token)
+    raw_symbol = _validate_symbol_input(symbol)
+    inst_upper = _validate_instrument_input(instrument)
+    raw_iv = _validate_interval_input(interval)
+    clean_expiry = _validate_expiry_input(expiry)
+    resolved_strike = _validate_strike_input(strike)
+    explicit_key = _validate_instrument_key_input(instrument_key)
+
+    candles_sem = _get_endpoint_semaphore("candles", 30)
+    try:
+        await asyncio.wait_for(candles_sem.acquire(), timeout=2.0)
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=429,
+            detail="Candles service is busy; please retry shortly",
+            headers={"Retry-After": "2"},
+        )
+
+    effective_tok = resolve_effective_upstox_token(x_upstox_token or x_upstox_session)
     ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
     try:
-        raw_symbol = str(symbol or "NIFTY").strip().upper()
-        inst_upper = str(instrument or "SPOT").strip().upper()
-        resolved_strike = strike
         effective_symbol = raw_symbol
+        expiry = clean_expiry
 
-        explicit_key = instrument_key.strip() if instrument_key else ""
         if not explicit_key and "|" in str(symbol or ""):
-            explicit_key = str(symbol).strip()
+            explicit_key = _validate_instrument_key_input(symbol)
             if inst_upper == "SPOT" and explicit_key.upper().startswith("NSE_FO|"):
                 inst_upper = "OPT"
 
@@ -4559,7 +5323,6 @@ async def get_live_candles(
                 inst_upper = "OPT"
 
         meta = resolve_symbol(effective_symbol)
-        raw_iv = str(interval).strip()
         norm_iv = _normalize_candle_interval(raw_iv)
         feed_scope = f"LIVE:{_token_fingerprint(effective_tok)}" if effective_tok else "FREE"
         api_cache_key = (
@@ -4627,14 +5390,17 @@ async def get_live_candles(
                 "candles": free_candles,
             }
             if free_candles:
-                CANDLE_API_RESPONSE_CACHE[free_cache_key] = (
+                _set_bounded_cache(
+                    CANDLE_API_RESPONSE_CACHE,
+                    free_cache_key,
                     time.monotonic(),
                     {
                         **free_payload,
                         "candles": [dict(bar) for bar in free_candles],
                     },
+                    ttl_default=900.0,
+                    max_entries=MAX_CANDLE_API_RESPONSE_CACHE_ENTRIES,
                 )
-                _prune_cache_if_needed(CANDLE_API_RESPONSE_CACHE, ttl_default=900.0)
             return free_payload
 
         if not effective_tok:
@@ -4913,17 +5679,21 @@ async def get_live_candles(
             "candles": candles,
         }
         if candles:
-            CANDLE_API_RESPONSE_CACHE[api_cache_key] = (
+            _set_bounded_cache(
+                CANDLE_API_RESPONSE_CACHE,
+                api_cache_key,
                 time.monotonic(),
                 {
                     **response_payload,
                     "candles": [dict(bar) for bar in candles],
                 },
+                ttl_default=900.0,
+                max_entries=MAX_CANDLE_API_RESPONSE_CACHE_ENTRIES,
             )
-            _prune_cache_if_needed(CANDLE_API_RESPONSE_CACHE, ttl_default=900.0)
         return response_payload
     finally:
         _UPSTOX_TOKEN_CTX.reset(ctx_reset)
+        candles_sem.release()
 
 
 # =====================================================================
@@ -4932,9 +5702,9 @@ async def get_live_candles(
 
 
 class ScannerOperand(BaseModel):
-    kind: str = Field("indicator")
-    timeframe: str = Field("1D")
-    metric: str = Field("close")
+    kind: str = Field("indicator", max_length=16)
+    timeframe: str = Field("1D", max_length=16)
+    metric: str = Field("close", max_length=32)
     period: int = Field(20, ge=1, le=250)
     offset: int = Field(0, ge=0, le=100)
     value: float = Field(0.0)
@@ -4944,17 +5714,26 @@ class ScannerOperand(BaseModel):
 
 class ScannerCondition(BaseModel):
     enabled: bool = True
-    logic_to_next: str = Field("AND")
+    logic_to_next: str = Field("AND", max_length=8)
     left: ScannerOperand
-    operator: str = Field("gt")
+    operator: str = Field("gt", max_length=32)
     right: ScannerOperand
 
 
 class ScannerRunRequest(BaseModel):
-    segment: str = Field("FNO_STOCKS")
-    match_mode: str = Field("ALL")
+    segment: str = Field("FNO_STOCKS", max_length=24)
+    match_mode: str = Field("ALL", max_length=8)
     conditions: List[ScannerCondition] = Field(default_factory=list)
     limit: int = Field(50, ge=1, le=250)
+
+
+_VALID_SCANNER_METRICS: Set[str] = {
+    "open", "high", "low", "close", "volume", "range", "vwap", "hh", "highest_high", "sma", "ema", "rsi"
+}
+_VALID_SCANNER_OPERATORS: Set[str] = {
+    "gt", ">", "lt", "<", "gte", ">=", "lte", "<=", "eq", "==",
+    "cross_above", "crosses_above", "cross_below", "crosses_below"
+}
 
 
 def _normalize_tf(tf: str) -> str:
@@ -5151,7 +5930,14 @@ def _has_fresh_scanner_cache(meta: Dict[str, Any], tf: str) -> bool:
     cc_key = f"{tok_scope}:{meta['instrument_key']}:{norm_tf}"
     cc_entry = CANDLE_CACHE.get(cc_key)
     if cc_entry and cc_entry[1] and (now_ts - cc_entry[0]) < SCANNER_CACHE_TTL_SEC:
-        SCANNER_CACHE[cache_key] = (cc_entry[0], [dict(bar) for bar in cc_entry[1]])
+        _set_bounded_cache(
+            SCANNER_CACHE,
+            cache_key,
+            cc_entry[0],
+            [dict(bar) for bar in cc_entry[1]],
+            ttl_default=SCANNER_CACHE_TTL_SEC,
+            max_entries=MAX_SCANNER_CACHE_ENTRIES,
+        )
         return True
     return False
 
@@ -5166,8 +5952,16 @@ def _get_cached_only_candles(meta: Dict[str, Any], tf: str) -> List[Dict[str, An
     cc_key = f"{tok_scope}:{meta['instrument_key']}:{norm_tf}"
     cc_entry = CANDLE_CACHE.get(cc_key)
     if cc_entry and cc_entry[1]:
-        SCANNER_CACHE[cache_key] = (cc_entry[0], [dict(bar) for bar in cc_entry[1]])
-        return cc_entry[1]
+        bars = [dict(bar) for bar in cc_entry[1]]
+        _set_bounded_cache(
+            SCANNER_CACHE,
+            cache_key,
+            cc_entry[0],
+            bars,
+            ttl_default=SCANNER_CACHE_TTL_SEC,
+            max_entries=MAX_SCANNER_CACHE_ENTRIES,
+        )
+        return bars
     return []
 
 
@@ -5189,7 +5983,14 @@ async def _get_cached_candles(
     cc_entry = CANDLE_CACHE.get(cc_key)
     if cc_entry and cc_entry[1] and (now_ts - cc_entry[0]) < SCANNER_CACHE_TTL_SEC:
         bars = [dict(bar) for bar in cc_entry[1]]
-        SCANNER_CACHE[cache_key] = (cc_entry[0], bars)
+        _set_bounded_cache(
+            SCANNER_CACHE,
+            cache_key,
+            cc_entry[0],
+            bars,
+            ttl_default=SCANNER_CACHE_TTL_SEC,
+            max_entries=MAX_SCANNER_CACHE_ENTRIES,
+        )
         return bars
 
     if not allow_live:
@@ -5200,8 +6001,14 @@ async def _get_cached_candles(
             meta, "SPOT", meta["instrument_key"], norm_tf
         )
         if candles:
-            SCANNER_CACHE[cache_key] = (time.monotonic(), candles)
-            _prune_cache_if_needed(SCANNER_CACHE, ttl_default=900.0)
+            _set_bounded_cache(
+                SCANNER_CACHE,
+                cache_key,
+                time.monotonic(),
+                candles,
+                ttl_default=SCANNER_CACHE_TTL_SEC,
+                max_entries=MAX_SCANNER_CACHE_ENTRIES,
+            )
         return candles
     except Exception as exc:
         if _is_auth_error(exc):
@@ -5222,9 +6029,13 @@ def _has_fresh_free_scanner_cache(meta: Dict[str, Any], tf: str) -> bool:
         return True
     fc_entry = FREE_CANDLE_CACHE.get(f"FREE:{sym}:{norm_tf}")
     if fc_entry and fc_entry[1] and (now_ts - fc_entry[0]) < SCANNER_CACHE_TTL_SEC:
-        FREE_SCANNER_CACHE[(sym, norm_tf)] = (
+        _set_bounded_cache(
+            FREE_SCANNER_CACHE,
+            (sym, norm_tf),
             fc_entry[0],
             [dict(bar) for bar in fc_entry[1]],
+            ttl_default=SCANNER_CACHE_TTL_SEC,
+            max_entries=MAX_FREE_SCANNER_CACHE_ENTRIES,
         )
         return True
     return False
@@ -5238,11 +6049,16 @@ def _get_cached_free_only_candles(meta: Dict[str, Any], tf: str) -> List[Dict[st
         return cached[1]
     fc_entry = FREE_CANDLE_CACHE.get(f"FREE:{sym}:{norm_tf}")
     if fc_entry and fc_entry[1]:
-        FREE_SCANNER_CACHE[(sym, norm_tf)] = (
+        bars = [dict(bar) for bar in fc_entry[1]]
+        _set_bounded_cache(
+            FREE_SCANNER_CACHE,
+            (sym, norm_tf),
             fc_entry[0],
-            [dict(bar) for bar in fc_entry[1]],
+            bars,
+            ttl_default=SCANNER_CACHE_TTL_SEC,
+            max_entries=MAX_FREE_SCANNER_CACHE_ENTRIES,
         )
-        return fc_entry[1]
+        return bars
     return []
 
 
@@ -5263,7 +6079,14 @@ async def _get_cached_free_candles(
     fc_entry = FREE_CANDLE_CACHE.get(f"FREE:{sym}:{norm_tf}")
     if fc_entry and fc_entry[1] and (now_ts - fc_entry[0]) < SCANNER_CACHE_TTL_SEC:
         bars = [dict(bar) for bar in fc_entry[1]]
-        FREE_SCANNER_CACHE[cache_key] = (fc_entry[0], bars)
+        _set_bounded_cache(
+            FREE_SCANNER_CACHE,
+            cache_key,
+            fc_entry[0],
+            bars,
+            ttl_default=SCANNER_CACHE_TTL_SEC,
+            max_entries=MAX_FREE_SCANNER_CACHE_ENTRIES,
+        )
         return bars
 
     if not allow_live:
@@ -5272,8 +6095,14 @@ async def _get_cached_free_candles(
     try:
         candles = await _fetch_yfinance_candles(meta, norm_tf)
         if candles:
-            FREE_SCANNER_CACHE[cache_key] = (time.monotonic(), candles)
-            _prune_cache_if_needed(FREE_SCANNER_CACHE, ttl_default=900.0)
+            _set_bounded_cache(
+                FREE_SCANNER_CACHE,
+                cache_key,
+                time.monotonic(),
+                candles,
+                ttl_default=SCANNER_CACHE_TTL_SEC,
+                max_entries=MAX_FREE_SCANNER_CACHE_ENTRIES,
+            )
         return candles
     except Exception:
         if allow_stale_on_error:
@@ -5767,176 +6596,329 @@ def get_scanner_presets():
     }
 
 
+def _build_scanner_coalesce_key(
+    auth_scope: str,
+    seg: str,
+    mode_norm: str,
+    conditions: List[ScannerCondition],
+) -> str:
+    canonical_conds = []
+    for c in conditions:
+        if not c.enabled:
+            continue
+        canonical_conds.append(
+            {
+                "logic": str(c.logic_to_next or "AND").strip().upper(),
+                "op": str(c.operator or "gt").strip().lower(),
+                "l": {
+                    "k": str(c.left.kind or "indicator").strip().lower(),
+                    "tf": _normalize_tf(c.left.timeframe),
+                    "m": str(c.left.metric or "close").strip().lower(),
+                    "p": int(c.left.period),
+                    "o": int(c.left.offset),
+                    "v": float(c.left.value),
+                    "mul": float(c.left.multiplier),
+                    "add": float(c.left.add),
+                },
+                "r": {
+                    "k": str(c.right.kind or "indicator").strip().lower(),
+                    "tf": _normalize_tf(c.right.timeframe),
+                    "m": str(c.right.metric or "close").strip().lower(),
+                    "p": int(c.right.period),
+                    "o": int(c.right.offset),
+                    "v": float(c.right.value),
+                    "mul": float(c.right.multiplier),
+                    "add": float(c.right.add),
+                },
+            }
+        )
+    raw_spec = json.dumps(
+        {
+            "scope": auth_scope,
+            "segment": seg,
+            "mode": mode_norm,
+            "conditions": canonical_conds,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw_spec.encode("utf-8")).hexdigest()
+
+
+def _slice_scanner_response(
+    base_result: Dict[str, Any], limit: int, coalesced: bool
+) -> Dict[str, Any]:
+    sliced_matches = [dict(m) for m in (base_result.get("matches") or [])[:limit]]
+    return {
+        **base_result,
+        "matched_count": len(sliced_matches),
+        "matches": sliced_matches,
+        "coalesced": coalesced,
+    }
+
+
 @app.post("/api/scanner/run")
 async def run_dynamic_scanner(
     req: ScannerRunRequest,
     x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+    x_upstox_session: Optional[str] = Header(default=None, alias="X-Upstox-Session"),
 ):
     global _ACTIVE_SCANNER_RUNS
-    effective_tok = resolve_effective_upstox_token(x_upstox_token)
+    if len(req.conditions) > 25:
+        raise HTTPException(status_code=400, detail="Too many scanner conditions (max 25)")
+    seg = str(req.segment or "FNO_STOCKS").strip().upper()
+    if seg not in ("FNO_STOCKS", "FNO_INDICES", "ALL_FNO"):
+        raise HTTPException(status_code=400, detail="Invalid scanner segment")
+    mode_norm = str(req.match_mode or "ALL").strip().upper()
+    if mode_norm not in ("ALL", "ANY"):
+        raise HTTPException(status_code=400, detail="Invalid scanner match_mode")
+
+    for cond in req.conditions:
+        if str(cond.logic_to_next or "AND").strip().upper() not in ("AND", "OR"):
+            raise HTTPException(status_code=400, detail="Invalid scanner condition logic")
+        if str(cond.operator or "gt").strip().lower() not in _VALID_SCANNER_OPERATORS:
+            raise HTTPException(status_code=400, detail="Invalid scanner operator")
+        for op in (cond.left, cond.right):
+            kind_norm = str(op.kind or "indicator").strip().lower()
+            if kind_norm not in ("indicator", "number"):
+                raise HTTPException(status_code=400, detail="Invalid scanner operand kind")
+            if kind_norm == "indicator":
+                if str(op.metric or "close").strip().lower() not in _VALID_SCANNER_METRICS:
+                    raise HTTPException(status_code=400, detail="Invalid scanner metric")
+                _validate_interval_input(op.timeframe)
+            for num_val in (op.value, op.multiplier, op.add):
+                if not math.isfinite(float(num_val)) or abs(float(num_val)) > 1e12:
+                    raise HTTPException(status_code=400, detail="Scanner numeric operand out of bounds")
+
+    effective_tok = resolve_effective_upstox_token(x_upstox_token or x_upstox_session)
+    auth_scope = f"LIVE:{_token_fingerprint(effective_tok)}" if effective_tok else "FREE"
+    coalesce_key = _build_scanner_coalesce_key(auth_scope, seg, mode_norm, req.conditions)
+    inflight_map = _get_scanner_inflight_map()
+
+    existing_fut = inflight_map.get(coalesce_key)
+    if existing_fut is not None and not existing_fut.done():
+        try:
+            shared_result = await asyncio.wait_for(
+                asyncio.shield(existing_fut),
+                timeout=SCANNER_RUN_TIMEOUT_SEC + SCANNER_QUEUE_TIMEOUT_SEC + 2.0,
+            )
+            return _slice_scanner_response(shared_result, req.limit, coalesced=True)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=429,
+                detail="Scanner is currently busy; please retry shortly",
+                headers={"Retry-After": "3"},
+            )
+
+    if len(inflight_map) >= _MAX_SCANNER_INFLIGHT:
+        raise HTTPException(
+            status_code=429,
+            detail="Scanner queue is full; please retry shortly",
+            headers={"Retry-After": "3"},
+        )
+
+    loop = asyncio.get_running_loop()
+    leader_fut: asyncio.Future = loop.create_future()
+    leader_fut.add_done_callback(_consume_future_exception)
+    inflight_map[coalesce_key] = leader_fut
+
     ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
     try:
-        await sync_fno_stocks_from_upstox(force=False)
-
-        seg = str(req.segment or "FNO_STOCKS").strip().upper()
-        if seg == "FNO_INDICES":
-            universe = FNO_INDICES
-        elif seg == "ALL_FNO":
-            universe = FNO_INDICES + FNO_STOCKS
-        else:
-            universe = FNO_STOCKS
-
-        active_conds = [c for c in req.conditions if c.enabled]
-        needed_tfs: Set[str] = set()
-        for c in active_conds:
-            if c.left.kind.lower() != "number":
-                needed_tfs.add(_normalize_tf(c.left.timeframe))
-            if c.right.kind.lower() != "number":
-                needed_tfs.add(_normalize_tf(c.right.timeframe))
-        if not needed_tfs:
-            needed_tfs.add("1D")
-
-        primary_tf = "1D" if "1D" in needed_tfs else sorted(needed_tfs)[0]
-        scan_start = time.monotonic()
-        deadline = scan_start + SCANNER_RUN_TIMEOUT_SEC
-
-        def _evaluate_stock(candles_by_tf: Dict[str, List[Dict[str, Any]]]) -> bool:
-            if not active_conds:
-                return bool(candles_by_tf.get(primary_tf))
-            mode = str(req.match_mode or "ALL").strip().upper()
-            if mode == "ANY":
-                return any(_evaluate_condition(candles_by_tf, c) for c in active_conds)
-            acc = _evaluate_condition(candles_by_tf, active_conds[0])
-            for idx in range(1, len(active_conds)):
-                prev_logic = str(active_conds[idx - 1].logic_to_next or "AND").upper()
-                curr_res = _evaluate_condition(candles_by_tf, active_conds[idx])
-                if prev_logic == "OR":
-                    acc = acc or curr_res
-                else:
-                    acc = acc and curr_res
-            return acc
-
-        async def _execute_scan(use_free_feed: bool) -> Dict[str, Any]:
-            sem = asyncio.Semaphore(SCANNER_CONCURRENCY)
-            scanned_symbols: Set[str] = set()
-            matched_entries: List[Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]]]] = []
-            rate_limited_mid_scan = False
-            timed_out_early = False
-            auth_error: Optional[Exception] = None
-
-            has_fresh_fn = _has_fresh_free_scanner_cache if use_free_feed else _has_fresh_scanner_cache
-            cached_only_fn = _get_cached_free_only_candles if use_free_feed else _get_cached_only_candles
-            cached_live_fn = _get_cached_free_candles if use_free_feed else _get_cached_candles
-
-            async def _scan_one(meta: Dict[str, Any], live_fetch: bool) -> None:
-                nonlocal rate_limited_mid_scan, auth_error
-                sym = meta["symbol"]
-                if sym in scanned_symbols:
-                    return
-
-                all_cached = all(has_fresh_fn(meta, tf) for tf in needed_tfs)
-                candles_by_tf: Dict[str, List[Dict[str, Any]]] = {}
-
-                if all_cached or not live_fetch:
-                    for tf in needed_tfs:
-                        candles_by_tf[tf] = cached_only_fn(meta, tf)
-                else:
-                    async with sem:
-                        if sym in scanned_symbols:
-                            return
-                        use_live = not rate_limited_mid_scan and (deadline - time.monotonic()) > 0.75
-                        for tf in needed_tfs:
-                            if not use_live:
-                                candles_by_tf[tf] = cached_only_fn(meta, tf)
-                                continue
-                            try:
-                                candles_by_tf[tf] = await cached_live_fn(
-                                    meta, tf, allow_live=True, allow_stale_on_error=True
-                                )
-                            except Exception as exc:
-                                if not use_free_feed and _is_auth_error(exc):
-                                    auth_error = exc
-                                    raise
-                                if _is_rate_limit_error(exc):
-                                    rate_limited_mid_scan = True
-                                candles_by_tf[tf] = cached_only_fn(meta, tf)
-
-                if sym not in scanned_symbols:
-                    scanned_symbols.add(sym)
-                    if _evaluate_stock(candles_by_tf):
-                        matched_entries.append((meta, candles_by_tf))
-
-            for batch_start in range(0, len(universe), SCANNER_BATCH_SIZE):
-                batch = universe[batch_start : batch_start + SCANNER_BATCH_SIZE]
-                remaining = deadline - time.monotonic()
-                if rate_limited_mid_scan or remaining <= 1.0:
-                    if remaining <= 1.0:
-                        timed_out_early = True
-                    for item in universe[batch_start:]:
-                        await _scan_one(item, live_fetch=False)
-                    break
-
-                tasks = [
-                    asyncio.create_task(_scan_one(item, live_fetch=True)) for item in batch
-                ]
-                try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*tasks, return_exceptions=True),
-                        timeout=remaining,
-                    )
-                except asyncio.TimeoutError:
-                    timed_out_early = True
-                    for t in tasks:
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    for item in universe:
-                        if item["symbol"] not in scanned_symbols:
-                            await _scan_one(item, live_fetch=False)
-                    break
-
-                if auth_error is not None:
-                    raise auth_error
-
-            matches: List[Dict[str, Any]] = []
-            for meta, candles_by_tf in matched_entries:
-                daily_candles = candles_by_tf.get("1D") or cached_only_fn(meta, "1D")
-                summary = _build_stock_summary(
-                    meta,
-                    daily_candles,
-                    fallback_candles=candles_by_tf.get(primary_tf),
-                )
-                matches.append(summary)
-
-            matches.sort(key=lambda x: abs(float(x.get("chg_pct") or 0.0)), reverse=True)
-
-            return {
-                "source": "FREE_PREVIEW" if use_free_feed else "UPSTOX_LIVE_SCANNER",
-                "segment": seg,
-                "match_mode": req.match_mode,
-                "total_scanned": len(scanned_symbols),
-                "universe_size": len(universe),
-                "matched_count": len(matches[: req.limit]),
-                "timeframes_used": sorted(needed_tfs),
-                "partial": bool(timed_out_early or rate_limited_mid_scan),
-                "timed_out_early": timed_out_early,
-                "rate_limited": rate_limited_mid_scan,
-                "elapsed_ms": int((time.monotonic() - scan_start) * 1000),
-                "matches": matches[: req.limit],
-            }
-
-        _ACTIVE_SCANNER_RUNS += 1
+        scanner_sem = _get_endpoint_semaphore("scanner_run", SCANNER_MAX_CONCURRENT_RUNS)
         try:
-            if not effective_tok:
-                return await _execute_scan(use_free_feed=True)
+            await asyncio.wait_for(scanner_sem.acquire(), timeout=SCANNER_QUEUE_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=429,
+                detail="Scanner is currently busy; please retry shortly",
+                headers={"Retry-After": "3"},
+            )
+
+        try:
+            await sync_fno_stocks_from_upstox(force=False)
+
+            if seg == "FNO_INDICES":
+                universe = FNO_INDICES
+            elif seg == "ALL_FNO":
+                universe = FNO_INDICES + FNO_STOCKS
+            else:
+                universe = FNO_STOCKS
+
+            active_conds = [c for c in req.conditions if c.enabled]
+            needed_tfs: Set[str] = set()
+            for c in active_conds:
+                if c.left.kind.lower() != "number":
+                    needed_tfs.add(_normalize_tf(c.left.timeframe))
+                if c.right.kind.lower() != "number":
+                    needed_tfs.add(_normalize_tf(c.right.timeframe))
+            if not needed_tfs:
+                needed_tfs.add("1D")
+
+            primary_tf = "1D" if "1D" in needed_tfs else sorted(needed_tfs)[0]
+            scan_start = time.monotonic()
+            deadline = scan_start + SCANNER_RUN_TIMEOUT_SEC
+
+            def _evaluate_stock(candles_by_tf: Dict[str, List[Dict[str, Any]]]) -> bool:
+                if not active_conds:
+                    return bool(candles_by_tf.get(primary_tf))
+                if mode_norm == "ANY":
+                    return any(_evaluate_condition(candles_by_tf, c) for c in active_conds)
+                acc = _evaluate_condition(candles_by_tf, active_conds[0])
+                for idx in range(1, len(active_conds)):
+                    prev_logic = str(active_conds[idx - 1].logic_to_next or "AND").upper()
+                    curr_res = _evaluate_condition(candles_by_tf, active_conds[idx])
+                    if prev_logic == "OR":
+                        acc = acc or curr_res
+                    else:
+                        acc = acc and curr_res
+                return acc
+
+            async def _execute_scan(use_free_feed: bool) -> Dict[str, Any]:
+                sem = asyncio.Semaphore(SCANNER_CONCURRENCY)
+                scanned_symbols: Set[str] = set()
+                matched_entries: List[Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]]]] = []
+                rate_limited_mid_scan = False
+                timed_out_early = False
+                auth_error: Optional[Exception] = None
+
+                has_fresh_fn = _has_fresh_free_scanner_cache if use_free_feed else _has_fresh_scanner_cache
+                cached_only_fn = _get_cached_free_only_candles if use_free_feed else _get_cached_only_candles
+                cached_live_fn = _get_cached_free_candles if use_free_feed else _get_cached_candles
+
+                async def _scan_one(meta: Dict[str, Any], live_fetch: bool) -> None:
+                    nonlocal rate_limited_mid_scan, auth_error
+                    sym = meta["symbol"]
+                    if sym in scanned_symbols:
+                        return
+
+                    all_cached = all(has_fresh_fn(meta, tf) for tf in needed_tfs)
+                    candles_by_tf: Dict[str, List[Dict[str, Any]]] = {}
+
+                    if all_cached or not live_fetch:
+                        for tf in needed_tfs:
+                            candles_by_tf[tf] = cached_only_fn(meta, tf)
+                    else:
+                        async with sem:
+                            if sym in scanned_symbols:
+                                return
+                            use_live = not rate_limited_mid_scan and (deadline - time.monotonic()) > 0.75
+                            for tf in needed_tfs:
+                                if not use_live:
+                                    candles_by_tf[tf] = cached_only_fn(meta, tf)
+                                    continue
+                                try:
+                                    candles_by_tf[tf] = await cached_live_fn(
+                                        meta, tf, allow_live=True, allow_stale_on_error=True
+                                    )
+                                except Exception as exc:
+                                    if not use_free_feed and _is_auth_error(exc):
+                                        auth_error = exc
+                                        raise
+                                    if _is_rate_limit_error(exc):
+                                        rate_limited_mid_scan = True
+                                    candles_by_tf[tf] = cached_only_fn(meta, tf)
+
+                    if sym not in scanned_symbols:
+                        scanned_symbols.add(sym)
+                        if _evaluate_stock(candles_by_tf):
+                            matched_entries.append((meta, candles_by_tf))
+
+                for batch_start in range(0, len(universe), SCANNER_BATCH_SIZE):
+                    batch = universe[batch_start : batch_start + SCANNER_BATCH_SIZE]
+                    remaining = deadline - time.monotonic()
+                    if rate_limited_mid_scan or remaining <= 1.0:
+                        if remaining <= 1.0:
+                            timed_out_early = True
+                        for item in universe[batch_start:]:
+                            await _scan_one(item, live_fetch=False)
+                        break
+
+                    tasks = [
+                        asyncio.create_task(_scan_one(item, live_fetch=True)) for item in batch
+                    ]
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*tasks, return_exceptions=True),
+                            timeout=remaining,
+                        )
+                    except asyncio.TimeoutError:
+                        timed_out_early = True
+                        for t in tasks:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        for item in universe:
+                            if item["symbol"] not in scanned_symbols:
+                                await _scan_one(item, live_fetch=False)
+                        break
+
+                    if auth_error is not None:
+                        raise auth_error
+
+                matches: List[Dict[str, Any]] = []
+                for meta, candles_by_tf in matched_entries:
+                    daily_candles = candles_by_tf.get("1D") or cached_only_fn(meta, "1D")
+                    summary = _build_stock_summary(
+                        meta,
+                        daily_candles,
+                        fallback_candles=candles_by_tf.get(primary_tf),
+                    )
+                    matches.append(summary)
+
+                matches.sort(key=lambda x: abs(float(x.get("chg_pct") or 0.0)), reverse=True)
+                top_matches = matches[:250]
+
+                return {
+                    "source": "FREE_PREVIEW" if use_free_feed else "UPSTOX_LIVE_SCANNER",
+                    "segment": seg,
+                    "match_mode": mode_norm,
+                    "total_scanned": len(scanned_symbols),
+                    "universe_size": len(universe),
+                    "matched_count": len(top_matches),
+                    "timeframes_used": sorted(needed_tfs),
+                    "partial": bool(timed_out_early or rate_limited_mid_scan),
+                    "timed_out_early": timed_out_early,
+                    "rate_limited": rate_limited_mid_scan,
+                    "elapsed_ms": int((time.monotonic() - scan_start) * 1000),
+                    "matches": top_matches,
+                }
+
+            _ACTIVE_SCANNER_RUNS += 1
             try:
-                return await _execute_scan(use_free_feed=False)
-            except Exception as exc:
-                if _is_auth_error(exc):
-                    print("[SCANNER_AUTH_FALLBACK] Upstox unauthorized; switching scan to FREE_PREVIEW")
-                    return await _execute_scan(use_free_feed=True)
-                raise
+                if not effective_tok:
+                    base_result = await _execute_scan(use_free_feed=True)
+                else:
+                    try:
+                        base_result = await _execute_scan(use_free_feed=False)
+                    except Exception as exc:
+                        if _is_auth_error(exc):
+                            print("[SCANNER_AUTH_FALLBACK] Upstox unauthorized; switching scan to FREE_PREVIEW")
+                            base_result = await _execute_scan(use_free_feed=True)
+                        else:
+                            raise
+            finally:
+                _ACTIVE_SCANNER_RUNS = max(0, _ACTIVE_SCANNER_RUNS - 1)
         finally:
-            _ACTIVE_SCANNER_RUNS = max(0, _ACTIVE_SCANNER_RUNS - 1)
+            scanner_sem.release()
+
+        if not leader_fut.done():
+            leader_fut.set_result(base_result)
+        return _slice_scanner_response(base_result, req.limit, coalesced=False)
+    except asyncio.CancelledError:
+        if not leader_fut.done():
+            leader_fut.set_exception(
+                HTTPException(
+                    status_code=503,
+                    detail="Scanner request interrupted; please retry shortly",
+                    headers={"Retry-After": "2"},
+                )
+            )
+        raise
+    except Exception as exc:
+        if not leader_fut.done():
+            leader_fut.set_exception(exc)
+        raise
     finally:
+        if inflight_map.get(coalesce_key) is leader_fut:
+            inflight_map.pop(coalesce_key, None)
         _UPSTOX_TOKEN_CTX.reset(ctx_reset)
