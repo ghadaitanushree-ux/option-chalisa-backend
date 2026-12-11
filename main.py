@@ -6998,9 +6998,9 @@ def _candle_ist_date_key(bar: Dict[str, Any]) -> str:
     return s_val[:10]
 
 
-def _calc_session_vwap(candles: List[Dict[str, Any]]) -> float:
+def _calc_session_vwap(candles: List[Dict[str, Any]]) -> Optional[float]:
     if not candles:
-        return 0.0
+        return None
 
     last_day = _candle_ist_date_key(candles[-1])
     session_bars = (
@@ -7012,9 +7012,9 @@ def _calc_session_vwap(candles: List[Dict[str, Any]]) -> float:
     cum_pv = 0.0
     cum_vol = 0.0
     for c in session_bars:
-        tp = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
         vol = float(c.get("volume") or 0.0)
         if vol > 0:
+            tp = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
             cum_pv += tp * vol
             cum_vol += vol
 
@@ -7024,13 +7024,13 @@ def _calc_session_vwap(candles: List[Dict[str, Any]]) -> float:
     cum_pv_all = 0.0
     cum_vol_all = 0.0
     for c in candles:
-        tp = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
         vol = float(c.get("volume") or 0.0)
         if vol > 0:
+            tp = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
             cum_pv_all += tp * vol
             cum_vol_all += vol
 
-    return (cum_pv_all / cum_vol_all) if cum_vol_all > 0 else 0.0
+    return (cum_pv_all / cum_vol_all) if cum_vol_all > 0 else None
 
 
 def _evaluate_index_trend(
@@ -7043,31 +7043,38 @@ def _evaluate_index_trend(
     last_idx = len(closes) - 1
     index_close = float(closes[last_idx])
     index_ema20 = _calc_ema(closes, 20, last_idx)
-    index_vwap = _calc_session_vwap(candles)
+    raw_vwap = _calc_session_vwap(candles)
+    valid_vwap = raw_vwap if (raw_vwap is not None and raw_vwap > 0) else None
+    rounded_vwap = round(valid_vwap, 2) if valid_vwap is not None else None
 
     if index_ema20 is None:
         return (
             "SIDEWAYS",
             round(index_close, 2),
             None,
-            round(index_vwap, 2),
+            rounded_vwap,
         )
 
-    vwap_bullish = (index_close > index_vwap) if index_vwap > 0 else True
-    vwap_bearish = (index_close < index_vwap) if index_vwap > 0 else True
-
-    if index_close > index_ema20 and vwap_bullish:
-        trend = "BULLISH"
-    elif index_close < index_ema20 and vwap_bearish:
-        trend = "BEARISH"
+    if valid_vwap is not None:
+        if index_close > index_ema20 and index_close > valid_vwap:
+            trend = "BULLISH"
+        elif index_close < index_ema20 and index_close < valid_vwap:
+            trend = "BEARISH"
+        else:
+            trend = "SIDEWAYS"
     else:
-        trend = "SIDEWAYS"
+        if index_close > index_ema20:
+            trend = "BULLISH"
+        elif index_close < index_ema20:
+            trend = "BEARISH"
+        else:
+            trend = "SIDEWAYS"
 
     return (
         trend,
         round(index_close, 2),
         round(index_ema20, 2),
-        round(index_vwap, 2),
+        rounded_vwap,
     )
 
 
@@ -7102,6 +7109,7 @@ def _evaluate_index_aligned_stock(
         or rsi14 is None
         or vol_sma_20 is None
         or vol_sma_20 <= 0
+        or vwap is None
         or vwap <= 0
     ):
         return None
@@ -7279,12 +7287,17 @@ async def _run_index_aligned_scanner(
                 source_label = "FREE_PREVIEW" if use_free_feed else "UPSTOX_LIVE_SCANNER"
 
                 if effective_side == "NONE":
+                    vwap_msg = (
+                        f"{index_vwap:.2f}"
+                        if (index_vwap is not None and index_vwap > 0)
+                        else "N/A (Index Vol 0)"
+                    )
                     return {
                         "source": source_label,
                         "status": "SIDEWAYS_SKIPPED",
                         "message": (
                             f"{idx_sym} is currently SIDEWAYS on {norm_tf} "
-                            f"(Close: {index_close}, EMA20: {index_ema20}, VWAP: {index_vwap}). "
+                            f"(Close: {index_close}, EMA20: {index_ema20}, VWAP: {vwap_msg}). "
                             "AUTO momentum scan skipped to avoid choppy trades."
                         ),
                         "index_symbol": idx_sym,
