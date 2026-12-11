@@ -21,7 +21,7 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 import httpx
@@ -174,6 +174,7 @@ _RATE_LIMIT_WINDOW_RULES: Dict[str, Tuple[int, float]] = {
     "/api/option-chain": (60, 60.0),
     "/api/candles": (90, 60.0),
     "/api/scanner/run": (10, 60.0),
+    "/api/scanner/index-aligned": (10, 60.0),
     "/api/auth/upstox/login": (15, 60.0),
     "/api/auth/upstox/callback": (15, 60.0),
     "/api/auth/session/exchange": (20, 60.0),
@@ -372,6 +373,7 @@ def _is_sensitive_cache_path(path: str) -> bool:
         "/api/option-chain",
         "/api/candles",
         "/api/scanner/run",
+        "/api/scanner/index-aligned",
         "/api/expiries",
         "/api/oi-alerts",
         "/health",
@@ -6922,3 +6924,588 @@ async def run_dynamic_scanner(
         if inflight_map.get(coalesce_key) is leader_fut:
             inflight_map.pop(coalesce_key, None)
         _UPSTOX_TOKEN_CTX.reset(ctx_reset)
+
+
+# =====================================================================
+# Index-Aligned Volume Momentum Scanner (/api/scanner/index-aligned)
+# =====================================================================
+
+_INDEX_ALIGNED_SYMBOLS: Set[str] = {"NIFTY", "BANKNIFTY", "SENSEX"}
+_INDEX_ALIGNED_TFS: Dict[str, str] = {"15M": "15m", "1H": "1H"}
+_INDEX_ALIGNED_DIRECTIONS: Set[str] = {"AUTO", "BULLISH", "BEARISH"}
+
+
+class IndexAlignedScannerRequest(BaseModel):
+    index_symbol: str = Field("NIFTY", max_length=32)
+    timeframe: str = Field("15m", max_length=16)
+    direction: str = Field("AUTO", max_length=16)
+    limit: Any = Field(30)
+
+
+def _validate_index_aligned_params(
+    index_symbol: str,
+    timeframe: str,
+    direction: str,
+    limit: Any,
+) -> Tuple[str, str, str, int]:
+    idx_sym = str(index_symbol or "").strip().upper()
+    if idx_sym not in _INDEX_ALIGNED_SYMBOLS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid index_symbol; expected NIFTY, BANKNIFTY, or SENSEX",
+        )
+
+    tf_key = str(timeframe or "").strip().upper()
+    norm_tf = _INDEX_ALIGNED_TFS.get(tf_key)
+    if norm_tf is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid timeframe; expected 15m or 1H",
+        )
+
+    dir_norm = str(direction or "").strip().upper()
+    if dir_norm not in _INDEX_ALIGNED_DIRECTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid direction; expected AUTO, BULLISH, or BEARISH",
+        )
+
+    if isinstance(limit, bool):
+        raise HTTPException(status_code=400, detail="Invalid limit; expected integer between 1 and 100")
+    try:
+        if isinstance(limit, float) and not limit.is_integer():
+            raise ValueError("non-integer")
+        limit_int = int(limit)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid limit; expected integer between 1 and 100")
+
+    if limit_int < 1 or limit_int > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid limit; must be between 1 and 100",
+        )
+
+    return idx_sym, norm_tf, dir_norm, limit_int
+
+
+def _candle_ist_date_key(bar: Dict[str, Any]) -> str:
+    t_val = bar.get("time")
+    if isinstance(t_val, (int, float)):
+        return datetime.fromtimestamp(int(t_val), tz=IST).strftime("%Y-%m-%d")
+    s_val = str(t_val or "").strip()
+    if s_val.isdigit():
+        return datetime.fromtimestamp(int(s_val), tz=IST).strftime("%Y-%m-%d")
+    return s_val[:10]
+
+
+def _calc_session_vwap(candles: List[Dict[str, Any]]) -> float:
+    if not candles:
+        return 0.0
+
+    last_day = _candle_ist_date_key(candles[-1])
+    session_bars = (
+        [c for c in candles if _candle_ist_date_key(c) == last_day]
+        if last_day
+        else candles
+    )
+
+    cum_pv = 0.0
+    cum_vol = 0.0
+    for c in session_bars:
+        tp = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
+        vol = float(c.get("volume") or 0.0)
+        if vol > 0:
+            cum_pv += tp * vol
+            cum_vol += vol
+
+    if cum_vol > 0:
+        return cum_pv / cum_vol
+
+    cum_pv_all = 0.0
+    cum_vol_all = 0.0
+    for c in candles:
+        tp = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
+        vol = float(c.get("volume") or 0.0)
+        if vol > 0:
+            cum_pv_all += tp * vol
+            cum_vol_all += vol
+
+    return (cum_pv_all / cum_vol_all) if cum_vol_all > 0 else 0.0
+
+
+def _evaluate_index_trend(
+    candles: List[Dict[str, Any]],
+) -> Tuple[str, Optional[float], Optional[float], Optional[float]]:
+    if not candles:
+        return "SIDEWAYS", None, None, None
+
+    closes = [float(c["close"]) for c in candles]
+    last_idx = len(closes) - 1
+    index_close = float(closes[last_idx])
+    index_ema20 = _calc_ema(closes, 20, last_idx)
+    index_vwap = _calc_session_vwap(candles)
+
+    if index_ema20 is None:
+        return (
+            "SIDEWAYS",
+            round(index_close, 2),
+            None,
+            round(index_vwap, 2),
+        )
+
+    vwap_bullish = (index_close > index_vwap) if index_vwap > 0 else True
+    vwap_bearish = (index_close < index_vwap) if index_vwap > 0 else True
+
+    if index_close > index_ema20 and vwap_bullish:
+        trend = "BULLISH"
+    elif index_close < index_ema20 and vwap_bearish:
+        trend = "BEARISH"
+    else:
+        trend = "SIDEWAYS"
+
+    return (
+        trend,
+        round(index_close, 2),
+        round(index_ema20, 2),
+        round(index_vwap, 2),
+    )
+
+
+def _evaluate_index_aligned_stock(
+    meta: Dict[str, Any],
+    candles: List[Dict[str, Any]],
+    daily_candles: List[Dict[str, Any]],
+    effective_side: str,
+) -> Optional[Dict[str, Any]]:
+    if not candles or len(candles) < 50:
+        return None
+
+    closes = [float(c["close"]) for c in candles]
+    volumes = [float(c.get("volume") or 0.0) for c in candles]
+    last_idx = len(candles) - 1
+
+    close = float(closes[last_idx])
+    vol = float(volumes[last_idx])
+    ema20 = _calc_ema(closes, 20, last_idx)
+    trend_ema = (
+        _calc_ema(closes, 200, last_idx)
+        if len(candles) >= 200
+        else _calc_ema(closes, 50, last_idx)
+    )
+    rsi14 = _calc_rsi(closes, 14, last_idx)
+    vol_sma_20 = _calc_sma(volumes, 20, last_idx)
+    vwap = _calc_session_vwap(candles)
+
+    if (
+        ema20 is None
+        or trend_ema is None
+        or rsi14 is None
+        or vol_sma_20 is None
+        or vol_sma_20 <= 0
+        or vwap <= 0
+    ):
+        return None
+
+    vol_ratio = vol / vol_sma_20
+    if vol_ratio < 1.5:
+        return None
+
+    prev_10_bars = candles[last_idx - 10 : last_idx]
+    if len(prev_10_bars) < 10:
+        return None
+    prev_10_high = max(float(b["high"]) for b in prev_10_bars)
+    prev_10_low = min(float(b["low"]) for b in prev_10_bars)
+
+    if effective_side == "BUY":
+        matched = (
+            close > ema20
+            and close > trend_ema
+            and close > vwap
+            and (55.0 <= rsi14 <= 78.0)
+            and vol_ratio >= 1.5
+            and close > prev_10_high
+        )
+    elif effective_side == "SELL":
+        matched = (
+            close < ema20
+            and close < trend_ema
+            and close < vwap
+            and (22.0 <= rsi14 <= 45.0)
+            and vol_ratio >= 1.5
+            and close < prev_10_low
+        )
+    else:
+        matched = False
+
+    if not matched:
+        return None
+
+    summary = _build_stock_summary(meta, daily_candles, fallback_candles=candles)
+    return {
+        "symbol": meta["symbol"],
+        "name": meta["name"],
+        "side": effective_side,
+        "ltp": round(close, 2),
+        "chg_pct": float(summary.get("chg_pct") or 0.0),
+        "volume": int(vol),
+        "vol_ratio": round(vol_ratio, 2),
+        "rsi": round(rsi14, 2),
+        "ema20": round(ema20, 2),
+        "vwap": round(vwap, 2),
+    }
+
+
+async def _run_index_aligned_scanner(
+    index_symbol: str,
+    timeframe: str,
+    direction: str,
+    limit: int,
+    x_upstox_token: Optional[str] = None,
+    x_upstox_session: Optional[str] = None,
+) -> Dict[str, Any]:
+    global _ACTIVE_SCANNER_RUNS
+
+    idx_sym, norm_tf, dir_norm, limit_int = _validate_index_aligned_params(
+        index_symbol=index_symbol,
+        timeframe=timeframe,
+        direction=direction,
+        limit=limit,
+    )
+
+    effective_tok = resolve_effective_upstox_token(x_upstox_token or x_upstox_session)
+    auth_scope = f"LIVE:{_token_fingerprint(effective_tok)}" if effective_tok else "FREE"
+    raw_spec = json.dumps(
+        {
+            "kind": "index_aligned",
+            "scope": auth_scope,
+            "index_symbol": idx_sym,
+            "timeframe": norm_tf,
+            "direction": dir_norm,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    coalesce_key = hashlib.sha256(raw_spec.encode("utf-8")).hexdigest()
+    inflight_map = _get_scanner_inflight_map()
+
+    existing_fut = inflight_map.get(coalesce_key)
+    if existing_fut is not None and not existing_fut.done():
+        try:
+            shared_result = await asyncio.wait_for(
+                asyncio.shield(existing_fut),
+                timeout=SCANNER_RUN_TIMEOUT_SEC + SCANNER_QUEUE_TIMEOUT_SEC + 2.0,
+            )
+            return _slice_scanner_response(shared_result, limit_int, coalesced=True)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=429,
+                detail="Scanner is currently busy; please retry shortly",
+                headers={"Retry-After": "3"},
+            )
+
+    if len(inflight_map) >= _MAX_SCANNER_INFLIGHT:
+        raise HTTPException(
+            status_code=429,
+            detail="Scanner queue is full; please retry shortly",
+            headers={"Retry-After": "3"},
+        )
+
+    loop = asyncio.get_running_loop()
+    leader_fut: asyncio.Future = loop.create_future()
+    leader_fut.add_done_callback(_consume_future_exception)
+    inflight_map[coalesce_key] = leader_fut
+
+    ctx_reset = _UPSTOX_TOKEN_CTX.set(effective_tok or None)
+    try:
+        scanner_sem = _get_endpoint_semaphore("scanner_run", SCANNER_MAX_CONCURRENT_RUNS)
+        try:
+            await asyncio.wait_for(scanner_sem.acquire(), timeout=SCANNER_QUEUE_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=429,
+                detail="Scanner is currently busy; please retry shortly",
+                headers={"Retry-After": "3"},
+            )
+
+        try:
+            await sync_fno_stocks_from_upstox(force=False)
+            index_meta = next(
+                (item for item in FNO_INDICES if item["symbol"] == idx_sym),
+                resolve_symbol(idx_sym),
+            )
+            universe = FNO_STOCKS
+            scan_start = time.monotonic()
+            deadline = scan_start + SCANNER_RUN_TIMEOUT_SEC
+
+            async def _execute_index_aligned(use_free_feed: bool) -> Dict[str, Any]:
+                cached_live_fn = (
+                    _get_cached_free_candles if use_free_feed else _get_cached_candles
+                )
+                has_fresh_fn = (
+                    _has_fresh_free_scanner_cache
+                    if use_free_feed
+                    else _has_fresh_scanner_cache
+                )
+                cached_only_fn = (
+                    _get_cached_free_only_candles
+                    if use_free_feed
+                    else _get_cached_only_candles
+                )
+
+                try:
+                    index_candles = await cached_live_fn(
+                        index_meta, norm_tf, allow_live=True, allow_stale_on_error=True
+                    )
+                except Exception as exc:
+                    if not use_free_feed and _is_auth_error(exc):
+                        raise
+                    index_candles = cached_only_fn(index_meta, norm_tf)
+
+                index_trend, index_close, index_ema20, index_vwap = _evaluate_index_trend(
+                    index_candles
+                )
+
+                if dir_norm == "BULLISH":
+                    effective_side = "BUY"
+                elif dir_norm == "BEARISH":
+                    effective_side = "SELL"
+                elif index_trend == "BULLISH":
+                    effective_side = "BUY"
+                elif index_trend == "BEARISH":
+                    effective_side = "SELL"
+                else:
+                    effective_side = "NONE"
+
+                source_label = "FREE_PREVIEW" if use_free_feed else "UPSTOX_LIVE_SCANNER"
+
+                if effective_side == "NONE":
+                    return {
+                        "source": source_label,
+                        "status": "SIDEWAYS_SKIPPED",
+                        "message": (
+                            f"{idx_sym} is currently SIDEWAYS on {norm_tf} "
+                            f"(Close: {index_close}, EMA20: {index_ema20}, VWAP: {index_vwap}). "
+                            "AUTO momentum scan skipped to avoid choppy trades."
+                        ),
+                        "index_symbol": idx_sym,
+                        "index_trend": index_trend,
+                        "direction": dir_norm,
+                        "effective_side": "NONE",
+                        "timeframe": norm_tf,
+                        "index_close": index_close,
+                        "index_ema20": index_ema20,
+                        "index_vwap": index_vwap,
+                        "total_scanned": 0,
+                        "universe_size": len(universe),
+                        "matched_count": 0,
+                        "partial": False,
+                        "timed_out_early": False,
+                        "rate_limited": False,
+                        "elapsed_ms": int((time.monotonic() - scan_start) * 1000),
+                        "matches": [],
+                    }
+
+                sem = asyncio.Semaphore(SCANNER_CONCURRENCY)
+                scanned_symbols: Set[str] = set()
+                matches: List[Dict[str, Any]] = []
+                rate_limited_mid_scan = False
+                timed_out_early = False
+                auth_error: Optional[Exception] = None
+
+                async def _scan_stock(meta: Dict[str, Any], live_fetch: bool) -> None:
+                    nonlocal rate_limited_mid_scan, auth_error
+                    sym = meta["symbol"]
+                    if sym in scanned_symbols:
+                        return
+
+                    if has_fresh_fn(meta, norm_tf) or not live_fetch:
+                        candles = cached_only_fn(meta, norm_tf)
+                    else:
+                        async with sem:
+                            if sym in scanned_symbols:
+                                return
+                            use_live = (
+                                not rate_limited_mid_scan
+                                and (deadline - time.monotonic()) > 0.75
+                            )
+                            if not use_live:
+                                candles = cached_only_fn(meta, norm_tf)
+                            else:
+                                try:
+                                    candles = await cached_live_fn(
+                                        meta,
+                                        norm_tf,
+                                        allow_live=True,
+                                        allow_stale_on_error=True,
+                                    )
+                                except Exception as exc:
+                                    if not use_free_feed and _is_auth_error(exc):
+                                        auth_error = exc
+                                        raise
+                                    if _is_rate_limit_error(exc):
+                                        rate_limited_mid_scan = True
+                                    candles = cached_only_fn(meta, norm_tf)
+
+                    if sym not in scanned_symbols:
+                        scanned_symbols.add(sym)
+                        daily_candles = cached_only_fn(meta, "1D")
+                        hit = _evaluate_index_aligned_stock(
+                            meta=meta,
+                            candles=candles,
+                            daily_candles=daily_candles,
+                            effective_side=effective_side,
+                        )
+                        if hit is not None:
+                            matches.append(hit)
+
+                for batch_start in range(0, len(universe), SCANNER_BATCH_SIZE):
+                    batch = universe[batch_start : batch_start + SCANNER_BATCH_SIZE]
+                    remaining = deadline - time.monotonic()
+                    if rate_limited_mid_scan or remaining <= 1.0:
+                        if remaining <= 1.0:
+                            timed_out_early = True
+                        for item in universe[batch_start:]:
+                            await _scan_stock(item, live_fetch=False)
+                        break
+
+                    tasks = [
+                        asyncio.create_task(_scan_stock(item, live_fetch=True))
+                        for item in batch
+                    ]
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*tasks, return_exceptions=True),
+                            timeout=remaining,
+                        )
+                    except asyncio.TimeoutError:
+                        timed_out_early = True
+                        for t in tasks:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        for item in universe:
+                            if item["symbol"] not in scanned_symbols:
+                                await _scan_stock(item, live_fetch=False)
+                        break
+
+                    if auth_error is not None:
+                        raise auth_error
+
+                matches.sort(
+                    key=lambda x: (
+                        float(x.get("vol_ratio") or 0.0),
+                        abs(float(x.get("chg_pct") or 0.0)),
+                    ),
+                    reverse=True,
+                )
+                top_matches = matches[:100]
+
+                return {
+                    "source": source_label,
+                    "status": "OK",
+                    "message": (
+                        f"Scanned {len(scanned_symbols)} F&O stocks aligned with "
+                        f"{idx_sym} ({index_trend} -> {effective_side}) on {norm_tf}."
+                    ),
+                    "index_symbol": idx_sym,
+                    "index_trend": index_trend,
+                    "direction": dir_norm,
+                    "effective_side": effective_side,
+                    "timeframe": norm_tf,
+                    "index_close": index_close,
+                    "index_ema20": index_ema20,
+                    "index_vwap": index_vwap,
+                    "total_scanned": len(scanned_symbols),
+                    "universe_size": len(universe),
+                    "matched_count": len(top_matches),
+                    "partial": bool(timed_out_early or rate_limited_mid_scan),
+                    "timed_out_early": timed_out_early,
+                    "rate_limited": rate_limited_mid_scan,
+                    "elapsed_ms": int((time.monotonic() - scan_start) * 1000),
+                    "matches": top_matches,
+                }
+
+            _ACTIVE_SCANNER_RUNS += 1
+            try:
+                if not effective_tok:
+                    base_result = await _execute_index_aligned(use_free_feed=True)
+                else:
+                    try:
+                        base_result = await _execute_index_aligned(use_free_feed=False)
+                    except Exception as exc:
+                        if _is_auth_error(exc):
+                            print(
+                                "[INDEX_ALIGNED_AUTH_FALLBACK] Upstox unauthorized; switching scan to FREE_PREVIEW"
+                            )
+                            base_result = await _execute_index_aligned(use_free_feed=True)
+                        else:
+                            raise
+            finally:
+                _ACTIVE_SCANNER_RUNS = max(0, _ACTIVE_SCANNER_RUNS - 1)
+        finally:
+            scanner_sem.release()
+
+        if not leader_fut.done():
+            leader_fut.set_result(base_result)
+        return _slice_scanner_response(base_result, limit_int, coalesced=False)
+    except asyncio.CancelledError:
+        if not leader_fut.done():
+            leader_fut.set_exception(
+                HTTPException(
+                    status_code=503,
+                    detail="Scanner request interrupted; please retry shortly",
+                    headers={"Retry-After": "2"},
+                )
+            )
+        raise
+    except Exception as exc:
+        if not leader_fut.done():
+            leader_fut.set_exception(exc)
+        raise
+    finally:
+        if inflight_map.get(coalesce_key) is leader_fut:
+            inflight_map.pop(coalesce_key, None)
+        _UPSTOX_TOKEN_CTX.reset(ctx_reset)
+
+
+@app.get("/api/scanner/index-aligned")
+async def get_index_aligned_scanner(
+    index_symbol: str = Query("NIFTY"),
+    timeframe: str = Query("15m"),
+    direction: str = Query("AUTO"),
+    limit: str = Query("30"),
+    x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+    x_upstox_session: Optional[str] = Header(default=None, alias="X-Upstox-Session"),
+):
+    return await _run_index_aligned_scanner(
+        index_symbol=index_symbol,
+        timeframe=timeframe,
+        direction=direction,
+        limit=limit,
+        x_upstox_token=x_upstox_token,
+        x_upstox_session=x_upstox_session,
+    )
+
+
+@app.post("/api/scanner/index-aligned")
+async def post_index_aligned_scanner(
+    req: Optional[IndexAlignedScannerRequest] = Body(default=None),
+    index_symbol: str = Query("NIFTY"),
+    timeframe: str = Query("15m"),
+    direction: str = Query("AUTO"),
+    limit: str = Query("30"),
+    x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
+    x_upstox_session: Optional[str] = Header(default=None, alias="X-Upstox-Session"),
+):
+    eff_index = req.index_symbol if req is not None else index_symbol
+    eff_tf = req.timeframe if req is not None else timeframe
+    eff_dir = req.direction if req is not None else direction
+    eff_limit = req.limit if req is not None else limit
+    return await _run_index_aligned_scanner(
+        index_symbol=eff_index,
+        timeframe=eff_tf,
+        direction=eff_dir,
+        limit=eff_limit,
+        x_upstox_token=x_upstox_token,
+        x_upstox_session=x_upstox_session,
+    )
