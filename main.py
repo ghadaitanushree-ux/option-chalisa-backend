@@ -175,6 +175,8 @@ _RATE_LIMIT_WINDOW_RULES: Dict[str, Tuple[int, float]] = {
     "/api/candles": (90, 60.0),
     "/api/scanner/run": (10, 60.0),
     "/api/scanner/index-aligned": (10, 60.0),
+    "/api/orders/place": (20, 60.0),
+    "/api/orders/live": (30, 60.0),
     "/api/auth/upstox/login": (15, 60.0),
     "/api/auth/upstox/callback": (15, 60.0),
     "/api/auth/session/exchange": (20, 60.0),
@@ -376,6 +378,8 @@ def _is_sensitive_cache_path(path: str) -> bool:
         "/api/scanner/index-aligned",
         "/api/expiries",
         "/api/oi-alerts",
+        "/api/orders/place",
+        "/api/orders/live",
         "/health",
     )
 
@@ -446,6 +450,8 @@ app.add_middleware(
         "Accept",
         "Authorization",
         "Content-Type",
+        "Idempotency-Key",
+        "X-Idempotency-Key",
         "X-Upstox-Token",
         "X-Upstox-Session",
     ],
@@ -7522,3 +7528,460 @@ async def post_index_aligned_scanner(
         x_upstox_token=x_upstox_token,
         x_upstox_session=x_upstox_session,
     )
+
+
+# =============================================================================
+# LIVE BROKER ORDER EXECUTION (mode: 'live', Idempotency-Key protected)
+# =============================================================================
+
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+_FO_INSTRUMENT_KEY_RE = re.compile(r"^(?:NSE|BSE)_FO\|[A-Za-z0-9._-]+$")
+_LIVE_ORDER_LOCK = threading.Lock()
+_LIVE_ORDER_IDEMPOTENCY_TTL_SEC = 24 * 3600.0
+_MAX_LIVE_IDEMPOTENCY_KEYS = 5000
+_LIVE_ORDER_IDEMPOTENCY: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_LIVE_ORDER_HISTORY: Dict[str, Deque[Dict[str, Any]]] = {}
+
+
+class LiveOrderLeg(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=32)
+    expiry: str = Field(..., min_length=4, max_length=32)
+    side: str = Field(..., min_length=3, max_length=4)
+    type: str = Field(..., min_length=2, max_length=2)
+    strike: float = Field(..., gt=0, le=1_000_000)
+    lots: int = Field(..., ge=1, le=100)
+    price: float = Field(default=0.0, ge=0, le=1_000_000)
+    quantity: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    instrument_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class PlaceLiveOrdersRequest(BaseModel):
+    mode: str = Field(..., min_length=1, max_length=16)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+    order_type: str = Field(default="MARKET", max_length=16)
+    product: str = Field(default="I", max_length=4)
+    legs: List[LiveOrderLeg] = Field(..., min_length=1, max_length=20)
+
+
+def _prune_live_order_idempotency_unlocked(now_mono: float) -> None:
+    stale_keys = [
+        k
+        for k, rec in _LIVE_ORDER_IDEMPOTENCY.items()
+        if now_mono - float(rec.get("updated_at", 0.0)) >= _LIVE_ORDER_IDEMPOTENCY_TTL_SEC
+    ]
+    for k in stale_keys:
+        _LIVE_ORDER_IDEMPOTENCY.pop(k, None)
+    while len(_LIVE_ORDER_IDEMPOTENCY) > _MAX_LIVE_IDEMPOTENCY_KEYS:
+        oldest_key = next(iter(_LIVE_ORDER_IDEMPOTENCY))
+        _LIVE_ORDER_IDEMPOTENCY.pop(oldest_key, None)
+
+
+def _normalize_order_expiry_str(raw_expiry: str) -> str:
+    clean = str(raw_expiry or "").strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", clean):
+        return clean
+    for fmt in ("%d %b %Y", "%d-%b-%Y", "%d %b", "%d-%b"):
+        try:
+            dt = datetime.strptime(clean, fmt)
+            if dt.year == 1900:
+                now_ist = datetime.now(IST)
+                dt = dt.replace(year=now_ist.year)
+                if dt.date() < now_ist.date() - timedelta(days=7):
+                    dt = dt.replace(year=now_ist.year + 1)
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return clean
+
+
+@app.get("/api/orders/live")
+async def get_live_orders_history() -> Dict[str, Any]:
+    """Return recent live broker orders scoped to the authenticated user's session."""
+    _ = get_auth_headers()
+    effective_tok = resolve_effective_upstox_token()
+    token_fp = _token_fingerprint(effective_tok)
+    with _LIVE_ORDER_LOCK:
+        records = list(_LIVE_ORDER_HISTORY.get(token_fp) or ())
+    return {
+        "mode": "live",
+        "count": len(records),
+        "orders": records,
+    }
+
+
+@app.post("/api/orders/place")
+async def place_live_orders(
+    req: PlaceLiveOrdersRequest,
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    x_idempotency_key_header: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
+) -> Dict[str, Any]:
+    """Place live F&O orders via Upstox broker API with idempotency protection."""
+    auth_headers = get_auth_headers()
+    effective_tok = resolve_effective_upstox_token()
+    token_fp = _token_fingerprint(effective_tok)
+
+    mode_norm = req.mode.strip().lower()
+    if mode_norm != "live":
+        raise HTTPException(
+            status_code=400,
+            detail="Only mode='live' is accepted on /api/orders/place",
+        )
+
+    header_key = (idempotency_key_header or x_idempotency_key_header or "").strip()
+    body_key = (req.idempotency_key or "").strip()
+    if header_key and body_key and header_key != body_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Idempotency-Key header does not match payload idempotency_key",
+        )
+    idem_key = header_key or body_key
+    if not idem_key or not _IDEMPOTENCY_KEY_RE.match(idem_key):
+        raise HTTPException(
+            status_code=400,
+            detail="Valid Idempotency-Key (8-128 alphanumeric, '-', '_', '.') is required",
+        )
+
+    order_type_norm = req.order_type.strip().upper()
+    if order_type_norm not in ("MARKET", "LIMIT"):
+        raise HTTPException(
+            status_code=400,
+            detail="order_type must be MARKET or LIMIT",
+        )
+
+    product_norm = req.product.strip().upper()
+    if product_norm not in ("I", "D"):
+        raise HTTPException(
+            status_code=400,
+            detail="product must be 'I' (Intraday) or 'D' (Delivery)",
+        )
+
+    validated_legs: List[Dict[str, Any]] = []
+    for idx, leg in enumerate(req.legs):
+        side_norm = leg.side.strip().upper()
+        opt_type_norm = leg.type.strip().upper()
+        sym_norm = leg.symbol.strip().upper()
+        if side_norm not in ("BUY", "SELL"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Leg {idx + 1}: side must be BUY or SELL",
+            )
+        if opt_type_norm not in ("CE", "PE"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Leg {idx + 1}: type must be CE or PE",
+            )
+        if order_type_norm == "LIMIT" and float(leg.price) <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Leg {idx + 1}: positive limit price is required for LIMIT orders",
+            )
+        explicit_ikey = (leg.instrument_key or "").strip()
+        if explicit_ikey and not _FO_INSTRUMENT_KEY_RE.match(explicit_ikey):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Leg {idx + 1}: invalid instrument_key format",
+            )
+        validated_legs.append(
+            {
+                "symbol": sym_norm,
+                "expiry": _normalize_order_expiry_str(leg.expiry),
+                "raw_expiry": leg.expiry.strip(),
+                "side": side_norm,
+                "type": opt_type_norm,
+                "strike": float(leg.strike),
+                "lots": int(leg.lots),
+                "price": float(leg.price),
+                "quantity": int(leg.quantity) if leg.quantity else None,
+                "instrument_key": explicit_ikey or None,
+            }
+        )
+
+    idem_cache_key = (token_fp, idem_key)
+    now_mono = time.monotonic()
+    with _LIVE_ORDER_LOCK:
+        _prune_live_order_idempotency_unlocked(now_mono)
+        existing = _LIVE_ORDER_IDEMPOTENCY.get(idem_cache_key)
+        if existing:
+            if existing.get("status") == "IN_FLIGHT":
+                raise HTTPException(
+                    status_code=409,
+                    detail="An identical live order request is already being processed",
+                )
+            cached_resp = existing.get("response")
+            if isinstance(cached_resp, dict):
+                return {**cached_resp, "idempotent_replay": True}
+        _LIVE_ORDER_IDEMPOTENCY[idem_cache_key] = {
+            "status": "IN_FLIGHT",
+            "updated_at": now_mono,
+        }
+
+    try:
+        client = await get_http_client()
+        contracts_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        results: List[Dict[str, Any]] = []
+        placed_count = 0
+        failed_count = 0
+        timestamp_ist = datetime.now(IST).strftime("%H:%M:%S")
+        broker_headers = {
+            **auth_headers,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        for idx, leg in enumerate(validated_legs):
+            sym_meta = resolve_symbol(leg["symbol"])
+            lot_size = int(sym_meta.get("lot_size") or 1)
+            instrument_token = leg["instrument_key"]
+            resolved_expiry = leg["expiry"]
+
+            if not instrument_token:
+                cache_pair = (leg["symbol"], leg["expiry"])
+                try:
+                    if cache_pair not in contracts_cache:
+                        chosen_exp, _, exp_contracts = await resolve_symbol_expiries(
+                            client,
+                            sym_meta["instrument_key"],
+                            leg["expiry"],
+                        )
+                        contracts_cache[cache_pair] = exp_contracts
+                        resolved_expiry = chosen_exp
+                    else:
+                        exp_contracts = contracts_cache[cache_pair]
+                        if exp_contracts and exp_contracts[0].get("expiry"):
+                            resolved_expiry = str(exp_contracts[0].get("expiry"))
+                    matched_contract = next(
+                        (
+                            c
+                            for c in exp_contracts
+                            if str(c.get("instrument_type", "")).upper() == leg["type"]
+                            and abs(float(c.get("strike_price") or 0.0) - leg["strike"]) < 0.05
+                        ),
+                        None,
+                    )
+                    if matched_contract:
+                        instrument_token = str(matched_contract.get("instrument_key") or "").strip()
+                        c_lot = int(matched_contract.get("lot_size") or 0)
+                        if c_lot > 0:
+                            lot_size = c_lot
+                except HTTPException as lookup_exc:
+                    failed_count += 1
+                    results.append(
+                        {
+                            "index": idx,
+                            "mode": "live",
+                            "symbol": leg["symbol"],
+                            "expiry": leg["raw_expiry"],
+                            "side": leg["side"],
+                            "type": leg["type"],
+                            "strike": leg["strike"],
+                            "lots": leg["lots"],
+                            "quantity": leg["lots"] * max(1, lot_size),
+                            "price": leg["price"],
+                            "status": "FAILED",
+                            "broker_order_id": None,
+                            "error_message": _redact_sensitive_text(lookup_exc.detail)[:200],
+                            "timestamp": timestamp_ist,
+                        }
+                    )
+                    continue
+
+            if not instrument_token:
+                failed_count += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "mode": "live",
+                        "symbol": leg["symbol"],
+                        "expiry": resolved_expiry,
+                        "side": leg["side"],
+                        "type": leg["type"],
+                        "strike": leg["strike"],
+                        "lots": leg["lots"],
+                        "quantity": leg["lots"] * max(1, lot_size),
+                        "price": leg["price"],
+                        "status": "FAILED",
+                        "broker_order_id": None,
+                        "error_message": "Matching option contract not found on broker",
+                        "timestamp": timestamp_ist,
+                    }
+                )
+                continue
+
+            quantity = int(leg["quantity"]) if leg["quantity"] else int(leg["lots"]) * max(1, lot_size)
+            if quantity <= 0 or quantity > 1_000_000:
+                failed_count += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "mode": "live",
+                        "symbol": leg["symbol"],
+                        "expiry": resolved_expiry,
+                        "side": leg["side"],
+                        "type": leg["type"],
+                        "strike": leg["strike"],
+                        "lots": leg["lots"],
+                        "quantity": quantity,
+                        "price": leg["price"],
+                        "status": "FAILED",
+                        "broker_order_id": None,
+                        "error_message": "Invalid order quantity",
+                        "timestamp": timestamp_ist,
+                    }
+                )
+                continue
+
+            broker_payload = {
+                "quantity": quantity,
+                "product": product_norm,
+                "validity": "DAY",
+                "price": round(float(leg["price"]), 2) if order_type_norm == "LIMIT" else 0,
+                "tag": "oc_live",
+                "instrument_token": instrument_token,
+                "order_type": order_type_norm,
+                "transaction_type": leg["side"],
+                "disclosed_quantity": 0,
+                "trigger_price": 0,
+                "is_amo": False,
+            }
+
+            try:
+                broker_resp = await client.post(
+                    f"{UPSTOX_BASE_URL}/order/place",
+                    headers=broker_headers,
+                    json=broker_payload,
+                    timeout=12.0,
+                )
+                resp_json: Dict[str, Any] = {}
+                try:
+                    parsed = broker_resp.json()
+                    if isinstance(parsed, dict):
+                        resp_json = parsed
+                except Exception:
+                    resp_json = {}
+
+                if 200 <= broker_resp.status_code < 300 and str(resp_json.get("status", "")).lower() != "error":
+                    data_obj = resp_json.get("data") if isinstance(resp_json.get("data"), dict) else {}
+                    broker_order_id = str(data_obj.get("order_id") or "").strip() or None
+                    placed_count += 1
+                    results.append(
+                        {
+                            "index": idx,
+                            "mode": "live",
+                            "symbol": leg["symbol"],
+                            "expiry": resolved_expiry,
+                            "side": leg["side"],
+                            "type": leg["type"],
+                            "strike": leg["strike"],
+                            "lots": leg["lots"],
+                            "quantity": quantity,
+                            "price": leg["price"],
+                            "status": "EXECUTED" if order_type_norm == "MARKET" else "OPEN",
+                            "broker_order_id": broker_order_id,
+                            "error_message": None,
+                            "timestamp": timestamp_ist,
+                        }
+                    )
+                else:
+                    err_list = resp_json.get("errors")
+                    raw_msg = ""
+                    if isinstance(err_list, list) and err_list:
+                        first_err = err_list[0]
+                        if isinstance(first_err, dict):
+                            raw_msg = str(first_err.get("message") or first_err.get("errorCode") or "")
+                    if not raw_msg:
+                        raw_msg = str(resp_json.get("message") or f"Broker returned HTTP {broker_resp.status_code}")
+                    failed_count += 1
+                    results.append(
+                        {
+                            "index": idx,
+                            "mode": "live",
+                            "symbol": leg["symbol"],
+                            "expiry": resolved_expiry,
+                            "side": leg["side"],
+                            "type": leg["type"],
+                            "strike": leg["strike"],
+                            "lots": leg["lots"],
+                            "quantity": quantity,
+                            "price": leg["price"],
+                            "status": "REJECTED",
+                            "broker_order_id": None,
+                            "error_message": _redact_sensitive_text(raw_msg)[:220],
+                            "timestamp": timestamp_ist,
+                        }
+                    )
+            except httpx.TimeoutException:
+                failed_count += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "mode": "live",
+                        "symbol": leg["symbol"],
+                        "expiry": resolved_expiry,
+                        "side": leg["side"],
+                        "type": leg["type"],
+                        "strike": leg["strike"],
+                        "lots": leg["lots"],
+                        "quantity": quantity,
+                        "price": leg["price"],
+                        "status": "FAILED",
+                        "broker_order_id": None,
+                        "error_message": "Broker order request timed out. Check broker order book before retrying.",
+                        "timestamp": timestamp_ist,
+                    }
+                )
+            except Exception as exc:
+                print(f"[LIVE_ORDER_ERR] idx={idx} err_type={type(exc).__name__}")
+                failed_count += 1
+                results.append(
+                    {
+                        "index": idx,
+                        "mode": "live",
+                        "symbol": leg["symbol"],
+                        "expiry": resolved_expiry,
+                        "side": leg["side"],
+                        "type": leg["type"],
+                        "strike": leg["strike"],
+                        "lots": leg["lots"],
+                        "quantity": quantity,
+                        "price": leg["price"],
+                        "status": "FAILED",
+                        "broker_order_id": None,
+                        "error_message": "Unable to reach broker order endpoint",
+                        "timestamp": timestamp_ist,
+                    }
+                )
+
+        response_payload: Dict[str, Any] = {
+            "mode": "live",
+            "idempotency_key": idem_key,
+            "idempotent_replay": False,
+            "order_type": order_type_norm,
+            "product": product_norm,
+            "placed_count": placed_count,
+            "failed_count": failed_count,
+            "results": results,
+        }
+
+        with _LIVE_ORDER_LOCK:
+            _LIVE_ORDER_IDEMPOTENCY[idem_cache_key] = {
+                "status": "COMPLETED",
+                "updated_at": time.monotonic(),
+                "response": response_payload,
+            }
+            history_dq = _LIVE_ORDER_HISTORY.setdefault(token_fp, deque(maxlen=500))
+            for item in reversed(results):
+                history_dq.appendleft({**item, "idempotency_key": idem_key})
+
+        return response_payload
+    except HTTPException:
+        with _LIVE_ORDER_LOCK:
+            rec = _LIVE_ORDER_IDEMPOTENCY.get(idem_cache_key)
+            if rec and rec.get("status") == "IN_FLIGHT":
+                _LIVE_ORDER_IDEMPOTENCY.pop(idem_cache_key, None)
+        raise
+    except Exception:
+        with _LIVE_ORDER_LOCK:
+            rec = _LIVE_ORDER_IDEMPOTENCY.get(idem_cache_key)
+            if rec and rec.get("status") == "IN_FLIGHT":
+                _LIVE_ORDER_IDEMPOTENCY.pop(idem_cache_key, None)
+        raise
