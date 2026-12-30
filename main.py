@@ -1,6 +1,7 @@
 
 import asyncio
 from collections import deque
+from contextlib import asynccontextmanager
 import contextvars
 import csv
 from datetime import datetime, timedelta, time as dt_time
@@ -13,6 +14,7 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 import threading
 import time
@@ -164,6 +166,7 @@ _EXCHANGE_CODE_TTL_SEC = 120.0
 _MAX_SESSIONS = 100_000
 _MAX_EXCHANGE_CODES = 50_000
 _MAX_RATE_LIMIT_BUCKETS = 100_000
+# Process-local in-memory state: Render must run with 1 Uvicorn worker unless moved to Redis.
 _SESSION_STORE: Dict[str, Dict[str, Any]] = {}
 _AUTH_EXCHANGE_CODES: Dict[str, Dict[str, Any]] = {}
 _SESSION_LOCK = threading.Lock()
@@ -400,7 +403,33 @@ class _UpstreamHTTPException(HTTPException):
         self.raw_hint = raw_hint
 
 
-app = FastAPI(title="OPTION CHALISA Live Backend + OI Alert Engine + Scanner")
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    await asyncio.to_thread(_load_live_order_state_from_db)
+
+    async def _ordered_startup_warmup() -> None:
+        await _preload_bhavcopy_on_startup()
+        await sync_fno_stocks_from_upstox(force=True)
+
+    warmup_task = asyncio.create_task(_ordered_startup_warmup())
+    scanner_task = asyncio.create_task(background_index_oi_scanner())
+    daily_cache_task = asyncio.create_task(_warmup_scanner_daily_cache())
+    try:
+        yield
+    finally:
+        for bg_task in (warmup_task, scanner_task, daily_cache_task):
+            if not bg_task.done():
+                bg_task.cancel()
+        await asyncio.gather(
+            warmup_task, scanner_task, daily_cache_task, return_exceptions=True
+        )
+        await close_http_client()
+
+
+app = FastAPI(
+    title="OPTION CHALISA Live Backend + OI Alert Engine + Scanner",
+    lifespan=_app_lifespan,
+)
 
 
 @app.middleware("http")
@@ -509,9 +538,6 @@ async def _preload_bhavcopy_on_startup() -> None:
         pass
 
 
-@app.on_event("startup")
-async def _on_startup_load_bhavcopy() -> None:
-    asyncio.create_task(_preload_bhavcopy_on_startup())
 FNO_INDICES: List[Dict[str, Any]] = [
     {
         "symbol": "NIFTY",
@@ -885,6 +911,293 @@ MAX_CANDLE_API_RESPONSE_CACHE_ENTRIES = 3000
 MAX_FREE_CANDLE_CACHE_ENTRIES = 1500
 MAX_SCANNER_CACHE_ENTRIES = 4000
 MAX_FREE_SCANNER_CACHE_ENTRIES = 1500
+
+# =====================================================================
+# Persistent SQLite Historical Candle Cache (Parameterized Queries)
+# =====================================================================
+
+_INTRADAY_TARGET_LOOKBACK_DAYS = 1825   # 5 years
+_HIGHER_TF_TARGET_LOOKBACK_DAYS = 5475  # 15 years
+_MAX_HIST_CHUNKS_PER_REQ = max(
+    4, min(80, int(os.getenv("MAX_HIST_CHUNKS_PER_REQ", "24") or 24))
+)
+
+
+def _resolve_candle_cache_db_path() -> str:
+    env_path = os.getenv("CANDLE_CACHE_DB_PATH", "").strip()
+    if env_path:
+        return os.path.abspath(env_path)
+    try:
+        file_ref = globals().get("__file__")
+        base_dir = (
+            os.path.dirname(os.path.abspath(file_ref))
+            if file_ref
+            else os.path.abspath(os.getcwd())
+        )
+    except Exception:
+        base_dir = os.path.abspath(os.getcwd())
+    if not base_dir:
+        base_dir = os.path.abspath(os.getcwd())
+    primary_path = os.path.join(base_dir, "candle_cache.sqlite3")
+    try:
+        if os.access(base_dir, os.W_OK):
+            return primary_path
+    except Exception:
+        pass
+    return os.path.join(tempfile.gettempdir(), "option_chalisa_candle_cache.sqlite3")
+
+
+_CANDLE_CACHE_DB_PATH = _resolve_candle_cache_db_path()
+_CANDLE_DB_LOCK = threading.Lock()
+_CANDLE_DB_INITIALIZED = False
+
+
+def _get_candle_db_conn() -> sqlite3.Connection:
+    global _CANDLE_DB_INITIALIZED
+    conn = sqlite3.connect(_CANDLE_CACHE_DB_PATH, timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    if not _CANDLE_DB_INITIALIZED:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS candles (
+                cache_key TEXT NOT NULL,
+                time_key TEXT NOT NULL,
+                sort_ts INTEGER NOT NULL,
+                open REAL NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                close REAL NOT NULL,
+                volume INTEGER NOT NULL DEFAULT 0,
+                oi INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (cache_key, time_key)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_candles_key_ts ON candles (cache_key, sort_ts)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS candle_meta (
+                cache_key TEXT PRIMARY KEY,
+                updated_at REAL NOT NULL,
+                oldest_time TEXT,
+                newest_time TEXT,
+                history_capped INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS live_order_idempotency (
+                token_fp TEXT NOT NULL,
+                idem_key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                response_json TEXT,
+                PRIMARY KEY (token_fp, idem_key)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS live_order_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_fp TEXT NOT NULL,
+                idem_key TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                record_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_live_order_history_fp ON live_order_history (token_fp, id DESC)"
+        )
+        conn.commit()
+        _CANDLE_DB_INITIALIZED = True
+    return conn
+
+
+def _candle_time_to_sort_ts(time_val: Any) -> int:
+    if isinstance(time_val, (int, float)):
+        return int(time_val)
+    raw = str(time_val or "").strip()
+    if not raw:
+        return 0
+    if raw.isdigit():
+        return int(raw)
+    try:
+        if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+            dt = datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=IST)
+            return int(dt.timestamp())
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=IST)
+        return int(dt.timestamp())
+    except Exception:
+        return 0
+
+
+def _merge_candle_bars(
+    existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    by_key: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+    for src_list in (existing, incoming):
+        for bar in src_list or []:
+            if not isinstance(bar, dict) or "time" not in bar:
+                continue
+            t_key = str(bar["time"])
+            by_key[t_key] = (_candle_time_to_sort_ts(bar["time"]), dict(bar))
+    merged = sorted(by_key.values(), key=lambda item: item[0])
+    return [item[1] for item in merged]
+
+
+def _disk_cache_save_candles(
+    cache_key: str,
+    candles: List[Dict[str, Any]],
+    source: str = "",
+    history_capped: bool = False,
+) -> None:
+    if not cache_key or not candles:
+        return
+    clean_rows: List[Tuple[Any, ...]] = []
+    oldest_t: Optional[str] = None
+    newest_t: Optional[str] = None
+    oldest_ts: Optional[int] = None
+    newest_ts: Optional[int] = None
+
+    for bar in candles:
+        if not isinstance(bar, dict) or "time" not in bar:
+            continue
+        t_key = str(bar["time"])
+        s_ts = _candle_time_to_sort_ts(bar["time"])
+        try:
+            o_v = float(bar["open"])
+            h_v = float(bar["high"])
+            l_v = float(bar["low"])
+            c_v = float(bar["close"])
+            if any(math.isnan(x) or math.isinf(x) for x in (o_v, h_v, l_v, c_v)):
+                continue
+            v_v = int(bar.get("volume") or 0)
+            oi_v = int(bar.get("oi") or 0)
+        except Exception:
+            continue
+        clean_rows.append((cache_key, t_key, s_ts, o_v, h_v, l_v, c_v, v_v, oi_v, source))
+        if oldest_ts is None or s_ts < oldest_ts:
+            oldest_ts = s_ts
+            oldest_t = t_key
+        if newest_ts is None or s_ts > newest_ts:
+            newest_ts = s_ts
+            newest_t = t_key
+
+    if not clean_rows:
+        return
+
+    try:
+        with _CANDLE_DB_LOCK:
+            conn = _get_candle_db_conn()
+            try:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO candles
+                    (cache_key, time_key, sort_ts, open, high, low, close, volume, oi, source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    clean_rows,
+                )
+                row_meta = conn.execute(
+                    "SELECT oldest_time, newest_time, history_capped FROM candle_meta WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
+                if row_meta:
+                    prev_old, prev_new, prev_capped = row_meta
+                    if prev_old and (oldest_t is None or _candle_time_to_sort_ts(prev_old) < _candle_time_to_sort_ts(oldest_t)):
+                        oldest_t = prev_old
+                    if prev_new and (newest_t is None or _candle_time_to_sort_ts(prev_new) > _candle_time_to_sort_ts(newest_t)):
+                        newest_t = prev_new
+                    capped_int = 1 if (history_capped or bool(prev_capped)) else 0
+                else:
+                    capped_int = 1 if history_capped else 0
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO candle_meta
+                    (cache_key, updated_at, oldest_time, newest_time, history_capped, source)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (cache_key, time.time(), oldest_t, newest_t, capped_int, source),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as exc:
+        print(f"[CANDLE_DB_SAVE_ERR] key={cache_key} err={repr(exc)}")
+
+
+def _disk_cache_load_candles(
+    cache_key: str,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    if not cache_key:
+        return [], {}
+    try:
+        with _CANDLE_DB_LOCK:
+            conn = _get_candle_db_conn()
+            try:
+                meta_row = conn.execute(
+                    "SELECT updated_at, oldest_time, newest_time, history_capped, source FROM candle_meta WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
+                rows = conn.execute(
+                    """
+                    SELECT time_key, sort_ts, open, high, low, close, volume, oi
+                    FROM candles
+                    WHERE cache_key = ?
+                    ORDER BY sort_ts ASC
+                    """,
+                    (cache_key,),
+                ).fetchall()
+            finally:
+                conn.close()
+        bars: List[Dict[str, Any]] = []
+        for t_key, _s_ts, o_v, h_v, l_v, c_v, v_v, oi_v in rows:
+            t_out: Any = int(t_key) if str(t_key).isdigit() else str(t_key)
+            bars.append(
+                {
+                    "time": t_out,
+                    "open": float(o_v),
+                    "high": float(h_v),
+                    "low": float(l_v),
+                    "close": float(c_v),
+                    "volume": int(v_v or 0),
+                    "oi": int(oi_v or 0),
+                }
+            )
+        meta: Dict[str, Any] = {}
+        if meta_row:
+            meta = {
+                "updated_at": float(meta_row[0] or 0.0),
+                "oldest_time": meta_row[1],
+                "newest_time": meta_row[2],
+                "history_capped": bool(meta_row[3]),
+                "source": str(meta_row[4] or ""),
+            }
+        return bars, meta
+    except Exception as exc:
+        print(f"[CANDLE_DB_LOAD_ERR] key={cache_key} err={repr(exc)}")
+        return [], {}
+
+
+def _target_lookback_days_for_interval(norm_iv: str) -> int:
+    if norm_iv in ("1D", "1W", "1M"):
+        return _HIGHER_TF_TARGET_LOOKBACK_DAYS
+    if norm_iv in ("5m", "15m", "30m", "1H", "2H", "4H"):
+        return _INTRADAY_TARGET_LOOKBACK_DAYS
+    if norm_iv == "3m":
+        return 30
+    return 10
 
 UPSTOX_GLOBAL_CONCURRENCY = 6
 WARMUP_CONCURRENCY = 2
@@ -1362,6 +1675,99 @@ def _validate_instrument_key_input(instrument_key: Optional[str]) -> str:
     if len(clean) > 80 or "|" not in clean or not _INSTRUMENT_KEY_INPUT_RE.match(clean):
         raise HTTPException(status_code=400, detail="Invalid instrument_key format")
     return clean
+
+
+def _validate_optional_iso_date(value: Optional[str], field_name: str) -> Optional[str]:
+    if value is None:
+        return None
+    clean = str(value).strip()
+    if not clean:
+        return None
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", clean):
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name} format (expected YYYY-MM-DD)")
+    try:
+        datetime.strptime(clean, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name} date")
+    return clean
+
+
+def _validate_before_input(before: Optional[str]) -> Tuple[Optional[str], Optional[int]]:
+    if before is None:
+        return None, None
+    clean = str(before).strip()
+    if not clean:
+        return None, None
+    if len(clean) > 32:
+        raise HTTPException(status_code=400, detail="Invalid before cursor")
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", clean):
+        try:
+            dt = datetime.strptime(clean, "%Y-%m-%d").replace(tzinfo=IST)
+            return clean, int(dt.timestamp())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid before date")
+    try:
+        num = int(float(clean))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid before cursor")
+    if num <= 0 or num > 4_102_444_800:  # 2100-01-01
+        raise HTTPException(status_code=400, detail="before cursor out of range")
+    return str(num), num
+
+
+def _apply_candle_pagination(
+    candles: List[Dict[str, Any]],
+    before_ts: Optional[int],
+    from_date: Optional[str],
+    to_date: Optional[str],
+    limit: Optional[int],
+    is_daily: bool,
+    history_capped_by_source: bool,
+    target_lookback_days: int,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    filtered = list(candles or [])
+    if from_date:
+        from_ts = int(datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=IST).timestamp())
+        filtered = [b for b in filtered if _candle_time_to_sort_ts(b.get("time")) >= from_ts]
+    if to_date:
+        to_end_ts = int(
+            datetime.strptime(to_date, "%Y-%m-%d")
+            .replace(hour=23, minute=59, second=59, tzinfo=IST)
+            .timestamp()
+        )
+        filtered = [b for b in filtered if _candle_time_to_sort_ts(b.get("time")) <= to_end_ts]
+    if before_ts is not None:
+        filtered = [b for b in filtered if _candle_time_to_sort_ts(b.get("time")) < before_ts]
+
+    total_matching = len(filtered)
+    has_more = False
+    if limit is not None and limit > 0 and total_matching > limit:
+        page = filtered[-limit:]
+        has_more = True
+    else:
+        page = filtered
+
+    oldest_time: Any = page[0]["time"] if page else None
+    newest_time: Any = page[-1]["time"] if page else None
+
+    if not has_more and page and not history_capped_by_source:
+        oldest_ts = _candle_time_to_sort_ts(oldest_time)
+        target_start_ts = int(
+            (datetime.now(IST) - timedelta(days=target_lookback_days)).timestamp()
+        )
+        # More history may be fetchable if our oldest bar is still newer than target window
+        buffer_sec = 7 * 86400 if is_daily else 3 * 86400
+        if oldest_ts > target_start_ts + buffer_sec:
+            has_more = True
+
+    return page, {
+        "has_more": bool(has_more),
+        "oldest_time": oldest_time,
+        "newest_time": newest_time,
+        "history_capped_by_source": bool(history_capped_by_source),
+        "target_lookback_days": int(target_lookback_days),
+        "total_cached_bars": len(candles or []),
+    }
 
 
 def _sanitize_bearer_token(raw: str) -> str:
@@ -2061,22 +2467,24 @@ async def _fetch_direct_yahoo_candles(
     yf_symbol: str, norm_iv: str
 ) -> List[Dict[str, Any]]:
     iv_lower = norm_iv.lower()
-    spec_map: Dict[str, Tuple[str, str, bool]] = {
-        "1m": ("1m", "5d", False),
-        "3m": ("1m", "5d", False),
-        "5m": ("5m", "15d", False),
-        "15m": ("15m", "30d", False),
-        "30m": ("30m", "30d", False),
-        "1h": ("60m", "60d", False),
-        "2h": ("60m", "60d", False),
-        "4h": ("60m", "60d", False),
-        "1d": ("1d", "2y", True),
-        "1w": ("1wk", "5y", True),
+    spec_map: Dict[str, Tuple[str, Tuple[str, ...], bool]] = {
+        "1m": ("1m", ("7d", "5d", "1d"), False),
+        "3m": ("1m", ("7d", "5d", "1d"), False),
+        "5m": ("5m", ("60d", "30d", "15d"), False),
+        "15m": ("15m", ("60d", "30d", "15d"), False),
+        "30m": ("30m", ("60d", "30d", "15d"), False),
+        "1h": ("60m", ("730d", "365d", "180d", "60d"), False),
+        "2h": ("60m", ("730d", "365d", "180d", "60d"), False),
+        "4h": ("60m", ("730d", "365d", "180d", "60d"), False),
+        "1d": ("1d", ("15y", "10y", "5y", "2y"), True),
+        "1w": ("1wk", ("15y", "10y", "5y", "2y"), True),
     }
     if norm_iv == "1M":
-        yf_interval, yf_range, is_daily = ("1mo", "10y", True)
+        yf_interval, yf_ranges, is_daily = ("1mo", ("15y", "10y", "5y", "2y"), True)
     else:
-        yf_interval, yf_range, is_daily = spec_map.get(iv_lower, ("1d", "2y", True))
+        yf_interval, yf_ranges, is_daily = spec_map.get(
+            iv_lower, ("1d", ("15y", "10y", "5y", "2y"), True)
+        )
 
     client = await get_http_client()
     headers = {
@@ -2087,67 +2495,69 @@ async def _fetch_direct_yahoo_candles(
         "Accept": "application/json,text/plain,*/*",
     }
     encoded_sym = quote(yf_symbol, safe="")
-    urls = [
-        f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_interval}&range={yf_range}",
-        f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_interval}&range={yf_range}",
-    ]
 
-    for url in urls:
-        try:
-            resp = await client.get(url, headers=headers, timeout=12.0)
-            if resp.status_code != 200:
-                continue
-            data = resp.json()
-            result_list = ((data.get("chart") or {}).get("result")) or []
-            if not result_list:
-                continue
-            res = result_list[0]
-            timestamps = res.get("timestamp") or []
-            quote_arr = ((res.get("indicators") or {}).get("quote")) or []
-            if not timestamps or not quote_arr:
-                continue
-            q0 = quote_arr[0]
-            opens = q0.get("open") or []
-            highs = q0.get("high") or []
-            lows = q0.get("low") or []
-            closes = q0.get("close") or []
-            vols = q0.get("volume") or []
+    # Attempt longest supported range first, gracefully falling back if Yahoo returns empty/4xx
+    for yf_range in yf_ranges:
+        urls = [
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_interval}&range={yf_range}",
+            f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_interval}&range={yf_range}",
+        ]
+        for url in urls:
+            try:
+                resp = await client.get(url, headers=headers, timeout=14.0)
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                result_list = ((data.get("chart") or {}).get("result")) or []
+                if not result_list:
+                    continue
+                res = result_list[0]
+                timestamps = res.get("timestamp") or []
+                quote_arr = ((res.get("indicators") or {}).get("quote")) or []
+                if not timestamps or not quote_arr:
+                    continue
+                q0 = quote_arr[0]
+                opens = q0.get("open") or []
+                highs = q0.get("high") or []
+                lows = q0.get("low") or []
+                closes = q0.get("close") or []
+                vols = q0.get("volume") or []
 
-            candles: List[Dict[str, Any]] = []
-            seen_times: Set[Any] = set()
-            for idx_t, ts in enumerate(timestamps):
-                if idx_t >= len(closes) or closes[idx_t] is None:
-                    continue
-                o_v = opens[idx_t] if idx_t < len(opens) and opens[idx_t] is not None else closes[idx_t]
-                h_v = highs[idx_t] if idx_t < len(highs) and highs[idx_t] is not None else closes[idx_t]
-                l_v = lows[idx_t] if idx_t < len(lows) and lows[idx_t] is not None else closes[idx_t]
-                c_v = float(closes[idx_t])
-                if any(math.isnan(float(x)) or math.isinf(float(x)) for x in (o_v, h_v, l_v, c_v)):
-                    continue
-                v_raw = vols[idx_t] if idx_t < len(vols) and vols[idx_t] is not None else 0
-                v_int = int(float(v_raw))
+                candles: List[Dict[str, Any]] = []
+                seen_times: Set[Any] = set()
+                for idx_t, ts in enumerate(timestamps):
+                    if idx_t >= len(closes) or closes[idx_t] is None:
+                        continue
+                    o_v = opens[idx_t] if idx_t < len(opens) and opens[idx_t] is not None else closes[idx_t]
+                    h_v = highs[idx_t] if idx_t < len(highs) and highs[idx_t] is not None else closes[idx_t]
+                    l_v = lows[idx_t] if idx_t < len(lows) and lows[idx_t] is not None else closes[idx_t]
+                    c_v = float(closes[idx_t])
+                    if any(math.isnan(float(x)) or math.isinf(float(x)) for x in (o_v, h_v, l_v, c_v)):
+                        continue
+                    v_raw = vols[idx_t] if idx_t < len(vols) and vols[idx_t] is not None else 0
+                    v_int = int(float(v_raw))
 
-                dt = datetime.fromtimestamp(int(ts), tz=IST)
-                time_val: Any = dt.strftime("%Y-%m-%d") if is_daily else int(dt.timestamp())
-                if time_val in seen_times:
-                    continue
-                seen_times.add(time_val)
-                candles.append(
-                    {
-                        "time": time_val,
-                        "open": round(float(o_v), 2),
-                        "high": round(float(h_v), 2),
-                        "low": round(float(l_v), 2),
-                        "close": round(c_v, 2),
-                        "volume": v_int,
-                        "oi": 0,
-                    }
-                )
-            if candles:
-                return candles
-        except Exception as exc:
-            print(f"[DIRECT_YAHOO_ERR] url={url} err={repr(exc)}")
-            continue
+                    dt = datetime.fromtimestamp(int(ts), tz=IST)
+                    time_val: Any = dt.strftime("%Y-%m-%d") if is_daily else int(dt.timestamp())
+                    if time_val in seen_times:
+                        continue
+                    seen_times.add(time_val)
+                    candles.append(
+                        {
+                            "time": time_val,
+                            "open": round(float(o_v), 2),
+                            "high": round(float(h_v), 2),
+                            "low": round(float(l_v), 2),
+                            "close": round(c_v, 2),
+                            "volume": v_int,
+                            "oi": 0,
+                        }
+                    )
+                if candles:
+                    return candles
+            except Exception as exc:
+                print(f"[DIRECT_YAHOO_ERR] url={url} err={repr(exc)}")
+                continue
     return []
 
 
@@ -2997,6 +3407,7 @@ async def _fetch_bhavcopy_spot_price(sym: str, now_ist: Optional[datetime] = Non
     return None
 
 
+# Static spot hints below are strictly last-resort fallbacks when live/Bhavcopy/Yahoo quotes are unavailable.
 _STOCK_STATIC_SPOT_HINTS: Dict[str, float] = {
     "NIFTY": 25670.0,
     "NIFTY50": 25670.0,
@@ -3229,7 +3640,15 @@ async def _build_free_option_chain_fallback(
     meta = resolve_symbol(symbol)
     now_ist = datetime.now(IST)
     expiries = _get_default_expiries(now_ist=now_ist, symbol=symbol, meta=meta)
-    chosen_expiry = expiry if (expiry and expiry in expiries) else (expiries[0] if expiries else "2026-12-29")
+    if expiries:
+        fallback_next_expiry = expiries[0]
+    else:
+        curr_date = now_ist.date()
+        sym_key = str(meta.get("symbol") or symbol or "NIFTY").strip().upper()
+        target_wd = 1 if sym_key in {"NIFTY", "^NSEI"} else 3
+        days_ahead = (target_wd - curr_date.weekday()) % 7
+        fallback_next_expiry = (curr_date + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
+    chosen_expiry = expiry if (expiry and expiry in expiries) else fallback_next_expiry
     spot_price, free_spot_source = await _resolve_free_spot_with_source(meta)
     seg = str(meta.get("segment") or "STOCK").upper()
     sym_upper = str(meta.get("symbol") or symbol or "").upper()
@@ -3812,18 +4231,6 @@ async def _warmup_scanner_daily_cache() -> None:
     await asyncio.sleep(2.0)
     done_15m = await _warm_tf("15m", 0.22)
     print(f"SCANNER_15M_WARMUP_DONE: {done_15m}/{len(warm_universe)} symbols cached for 15m.")
-
-
-@app.on_event("startup")
-async def start_background_tasks() -> None:
-    asyncio.create_task(sync_fno_stocks_from_upstox(force=True))
-    asyncio.create_task(background_index_oi_scanner())
-    asyncio.create_task(_warmup_scanner_daily_cache())
-
-
-@app.on_event("shutdown")
-async def on_shutdown() -> None:
-    await close_http_client()
 
 
 @app.get("/health")
@@ -4497,37 +4904,50 @@ def _fetch_yfinance_candles_sync(yf_symbol: str, norm_iv: str) -> List[Dict[str,
         return []
 
     iv_lower = norm_iv.lower()
-    yf_spec_map: Dict[str, Tuple[str, str, int, int, bool]] = {
-        "1m": ("1m", "5d", 1, 1, False),
-        "3m": ("1m", "5d", 1, 3, False),
-        "5m": ("5m", "15d", 5, 5, False),
-        "15m": ("15m", "30d", 15, 15, False),
-        "30m": ("30m", "30d", 30, 30, False),
-        "1h": ("60m", "60d", 60, 60, False),
-        "2h": ("60m", "60d", 60, 120, False),
-        "4h": ("60m", "60d", 60, 240, False),
-        "1d": ("1d", "2y", 1440, 1440, True),
-        "1w": ("1wk", "5y", 10080, 10080, True),
+    yf_spec_map: Dict[str, Tuple[str, Tuple[str, ...], int, int, bool]] = {
+        "1m": ("1m", ("7d", "5d", "1d"), 1, 1, False),
+        "3m": ("1m", ("7d", "5d", "1d"), 1, 3, False),
+        "5m": ("5m", ("60d", "30d", "15d"), 5, 5, False),
+        "15m": ("15m", ("60d", "30d", "15d"), 15, 15, False),
+        "30m": ("30m", ("60d", "30d", "15d"), 30, 30, False),
+        "1h": ("60m", ("730d", "365d", "180d", "60d"), 60, 60, False),
+        "2h": ("60m", ("730d", "365d", "180d", "60d"), 60, 120, False),
+        "4h": ("60m", ("730d", "365d", "180d", "60d"), 60, 240, False),
+        "1d": ("1d", ("15y", "10y", "5y", "2y"), 1440, 1440, True),
+        "1w": ("1wk", ("15y", "10y", "5y", "2y"), 10080, 10080, True),
     }
     if norm_iv == "1M":
-        yf_interval, yf_period, src_mins, target_mins, is_daily = ("1mo", "10y", 43200, 43200, True)
+        yf_interval, yf_periods, src_mins, target_mins, is_daily = (
+            "1mo",
+            ("15y", "10y", "5y", "2y"),
+            43200,
+            43200,
+            True,
+        )
     else:
-        yf_interval, yf_period, src_mins, target_mins, is_daily = yf_spec_map.get(
-            iv_lower, ("1d", "2y", 1440, 1440, True)
+        yf_interval, yf_periods, src_mins, target_mins, is_daily = yf_spec_map.get(
+            iv_lower, ("1d", ("15y", "10y", "5y", "2y"), 1440, 1440, True)
         )
 
-    try:
-        ticker = yf.Ticker(yf_symbol)
-        df = ticker.history(
-            period=yf_period,
-            interval=yf_interval,
-            auto_adjust=False,
-            actions=False,
-            raise_errors=False,
-        )
-    except Exception as exc:
-        print(f"[YFINANCE_FETCH_ERR] ticker={yf_symbol} interval={norm_iv} err={repr(exc)}")
-        return []
+    df = None
+    for yf_period in yf_periods:
+        try:
+            ticker = yf.Ticker(yf_symbol)
+            candidate_df = ticker.history(
+                period=yf_period,
+                interval=yf_interval,
+                auto_adjust=False,
+                actions=False,
+                raise_errors=False,
+            )
+            if candidate_df is not None and not getattr(candidate_df, "empty", True):
+                df = candidate_df
+                break
+        except Exception as exc:
+            print(
+                f"[YFINANCE_FETCH_ERR] ticker={yf_symbol} interval={norm_iv} period={yf_period} err={repr(exc)}"
+            )
+            continue
 
     if df is None or getattr(df, "empty", True):
         return []
@@ -4660,6 +5080,18 @@ async def _fetch_yfinance_candles(
                 pass
 
         if candles:
+            disk_free_key = f"FREE:{sym}:{norm_iv}"
+            prev_disk_bars, _ = await asyncio.to_thread(_disk_cache_load_candles, disk_free_key)
+            if prev_disk_bars:
+                candles = _merge_candle_bars(prev_disk_bars, candles)
+            is_yf_intraday_capped = norm_iv in ("5m", "15m", "30m", "1H", "2H", "4H")
+            await asyncio.to_thread(
+                _disk_cache_save_candles,
+                disk_free_key,
+                candles,
+                source="YAHOO_NSE_DELAYED",
+                history_capped=is_yf_intraday_capped,
+            )
             now_ts = time.monotonic()
             copied = [dict(bar) for bar in candles]
             _set_bounded_cache(
@@ -4678,6 +5110,10 @@ async def _fetch_yfinance_candles(
                 ttl_default=SCANNER_CACHE_TTL_SEC,
                 max_entries=MAX_FREE_SCANNER_CACHE_ENTRIES,
             )
+        else:
+            disk_free_bars, _ = await asyncio.to_thread(_disk_cache_load_candles, f"FREE:{sym}:{norm_iv}")
+            if disk_free_bars:
+                candles = disk_free_bars
         if not inflight_fut.done():
             inflight_fut.set_result(candles)
         return candles
@@ -4695,6 +5131,9 @@ async def _fetch_candles_for_target(
     inst_label: str,
     target_key: str,
     raw_interval: str,
+    before_ts: Optional[int] = None,
+    from_date: Optional[str] = None,
+    to_date_param: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     global _UPSTOX_5MIN_UNSUPPORTED, _UPSTOX_15MIN_UNSUPPORTED
     clean_key = str(target_key or "").strip()
@@ -4708,7 +5147,9 @@ async def _fetch_candles_for_target(
     norm_iv = _normalize_candle_interval(raw_interval)
     iv_lower = norm_iv.lower()
     tok_scope = _token_fingerprint(resolve_effective_upstox_token())
-    cache_key = f"{tok_scope}:{clean_key}:{norm_iv}"
+    range_suffix = f":{before_ts or ''}:{from_date or ''}:{to_date_param or ''}"
+    cache_key = f"{tok_scope}:{clean_key}:{norm_iv}{range_suffix}"
+    disk_key = f"UPSTOX:{clean_key}:{norm_iv}"
     ttl_sec = _get_candle_cache_ttl(norm_iv)
 
     cached_entry = CANDLE_CACHE.get(cache_key)
@@ -4725,9 +5166,75 @@ async def _fetch_candles_for_target(
     inflight_fut.add_done_callback(_consume_future_exception)
     _CANDLE_INFLIGHT[cache_key] = inflight_fut
     try:
-        candles = await _fetch_candles_for_target_uncached(
-            meta, inst_label, clean_key, encoded_key, norm_iv, iv_lower
+        disk_bars, disk_meta = await asyncio.to_thread(_disk_cache_load_candles, disk_key)
+        is_paginated_request = bool(before_ts is not None or from_date or to_date_param)
+        disk_fresh = bool(
+            disk_bars
+            and disk_meta.get("updated_at")
+            and (time.time() - float(disk_meta["updated_at"])) < ttl_sec
         )
+
+        # Serve directly from persistent SQLite cache if fresh and covers requested window
+        if disk_fresh and not is_paginated_request:
+            candles = disk_bars
+        elif disk_bars and before_ts is not None:
+            older_on_disk = [
+                b for b in disk_bars if _candle_time_to_sort_ts(b.get("time")) < before_ts
+            ]
+            if len(older_on_disk) >= 120 or bool(disk_meta.get("history_capped")):
+                candles = disk_bars
+            else:
+                end_dt = datetime.fromtimestamp(before_ts - 60, tz=IST).date()
+                fetched = await _fetch_candles_for_target_uncached(
+                    meta,
+                    inst_label,
+                    clean_key,
+                    encoded_key,
+                    norm_iv,
+                    iv_lower,
+                    end_date_override=end_dt,
+                    existing_bars=disk_bars,
+                )
+                candles = _merge_candle_bars(disk_bars, fetched)
+                await asyncio.to_thread(
+                    _disk_cache_save_candles,
+                    disk_key,
+                    candles,
+                    source="UPSTOX_LIVE",
+                    history_capped=len(fetched) == 0,
+                )
+        else:
+            end_override = (
+                datetime.strptime(to_date_param, "%Y-%m-%d").date()
+                if to_date_param
+                else None
+            )
+            start_override = (
+                datetime.strptime(from_date, "%Y-%m-%d").date()
+                if from_date
+                else None
+            )
+            fetched = await _fetch_candles_for_target_uncached(
+                meta,
+                inst_label,
+                clean_key,
+                encoded_key,
+                norm_iv,
+                iv_lower,
+                start_date_override=start_override,
+                end_date_override=end_override,
+                existing_bars=disk_bars,
+            )
+            candles = _merge_candle_bars(disk_bars, fetched) if disk_bars else fetched
+            if candles:
+                await asyncio.to_thread(
+                    _disk_cache_save_candles,
+                    disk_key,
+                    candles,
+                    source="UPSTOX_LIVE",
+                    history_capped=False,
+                )
+
         if candles:
             _set_bounded_cache(
                 CANDLE_CACHE,
@@ -4756,6 +5263,9 @@ async def _fetch_candles_for_target_uncached(
     encoded_key: str,
     norm_iv: str,
     iv_lower: str,
+    start_date_override: Optional[Any] = None,
+    end_date_override: Optional[Any] = None,
+    existing_bars: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     global _UPSTOX_5MIN_UNSUPPORTED, _UPSTOX_15MIN_UNSUPPORTED
 
@@ -4830,23 +5340,26 @@ async def _fetch_candles_for_target_uncached(
         ]
 
     today = datetime.now(IST).date()
-    to_date = today.strftime("%Y-%m-%d")
+    effective_end_date = end_date_override if end_date_override is not None else today
+    to_date = effective_end_date.strftime("%Y-%m-%d")
 
-    if is_monthly:
-        lookback_days = 3650
-    elif is_weekly:
-        lookback_days = 2555
-    elif is_daily:
-        lookback_days = 1825
-    elif target_bucket_mins >= 30:
-        lookback_days = 30
+    if is_monthly or is_weekly or is_daily:
+        lookback_days = _HIGHER_TF_TARGET_LOOKBACK_DAYS  # 15 years (5475 days)
     elif target_bucket_mins >= 5:
-        lookback_days = 15
+        lookback_days = _INTRADAY_TARGET_LOOKBACK_DAYS   # 5 years (1825 days)
     elif target_bucket_mins >= 3:
-        lookback_days = 10
+        lookback_days = 30
     else:
-        # Compact recent window (~5 trading days) for fast, reliable 1m candles
-        lookback_days = 7
+        lookback_days = 10
+
+    # Incremental catch-up when SQLite cache already holds history up to a recent date
+    if existing_bars and start_date_override is None and end_date_override is None:
+        newest_bar_ts = _candle_time_to_sort_ts(existing_bars[-1].get("time"))
+        if newest_bar_ts > 0:
+            newest_bar_date = datetime.fromtimestamp(newest_bar_ts, tz=IST).date()
+            gap_days = (today - newest_bar_date).days + 2
+            if 0 < gap_days < lookback_days:
+                lookback_days = max(gap_days, 5)
 
     client = await get_http_client()
     chunk_sem = asyncio.Semaphore(SCANNER_CONCURRENCY)
@@ -4869,8 +5382,8 @@ async def _fetch_candles_for_target_uncached(
         api_ver: str, iv_spec: str, chunk_days: int, range_start: Any
     ) -> Tuple[List[List[Any]], bool, bool]:
         chunk_paths: List[str] = []
-        cursor_to = today
-        while cursor_to >= range_start:
+        cursor_to = effective_end_date
+        while cursor_to >= range_start and len(chunk_paths) < _MAX_HIST_CHUNKS_PER_REQ:
             cursor_from = max(range_start, cursor_to - timedelta(days=chunk_days - 1))
             c_to_str = cursor_to.strftime("%Y-%m-%d")
             c_from_str = cursor_from.strftime("%Y-%m-%d")
@@ -4917,8 +5430,13 @@ async def _fetch_candles_for_target_uncached(
         intra_spec: str,
         eff_lookback_days: int,
     ) -> Tuple[List[List[Any]], List[List[Any]], bool, bool]:
-        eff_start = today - timedelta(days=max(1, eff_lookback_days - 1))
+        eff_start = (
+            start_date_override
+            if start_date_override is not None
+            else effective_end_date - timedelta(days=max(1, eff_lookback_days - 1))
+        )
         eff_from = eff_start.strftime("%Y-%m-%d")
+        fetch_intra = end_date_override is None or end_date_override >= today
         intra_path = _build_intra_path(api_ver, intra_spec)
 
         hist_out: List[List[Any]] = []
@@ -4927,12 +5445,13 @@ async def _fetch_candles_for_target_uncached(
         hist_failed = False
         saw_rate_limit = False
 
-        if eff_lookback_days > chunk_size:
-            hist_chunk_res, intra_res = await asyncio.gather(
-                _fetch_hist_chunked(api_ver, iv_spec, chunk_size, eff_start),
-                fetch_upstox_get(client, intra_path),
-                return_exceptions=True,
-            )
+        if eff_lookback_days > chunk_size or (effective_end_date - eff_start).days + 1 > chunk_size:
+            tasks = [_fetch_hist_chunked(api_ver, iv_spec, chunk_size, eff_start)]
+            if fetch_intra:
+                tasks.append(fetch_upstox_get(client, intra_path))
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            hist_chunk_res = results[0]
+            intra_res = results[1] if fetch_intra else {"data": {"candles": []}}
             if isinstance(hist_chunk_res, Exception):
                 if _is_auth_error(hist_chunk_res):
                     raise hist_chunk_res
@@ -4952,11 +5471,12 @@ async def _fetch_candles_for_target_uncached(
                     _mark_unsupported_iv(api_ver, iv_spec)
         else:
             hist_path = _build_hist_path(api_ver, iv_spec, to_date, eff_from)
-            hist_res, intra_res = await asyncio.gather(
-                fetch_upstox_get(client, hist_path),
-                fetch_upstox_get(client, intra_path),
-                return_exceptions=True,
-            )
+            tasks = [fetch_upstox_get(client, hist_path)]
+            if fetch_intra:
+                tasks.append(fetch_upstox_get(client, intra_path))
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            hist_res = results[0]
+            intra_res = results[1] if fetch_intra else {"data": {"candles": []}}
             if isinstance(hist_res, Exception):
                 if _is_auth_error(hist_res):
                     raise hist_res
@@ -4996,6 +5516,7 @@ async def _fetch_candles_for_target_uncached(
             and not saw_rate_limit
             and not invalid_key
             and not unsupported_iv
+            and end_date_override is None
         ):
             yest_date = today - timedelta(days=1)
             short_days = min(eff_lookback_days, 30 if is_daily else 15)
@@ -5028,11 +5549,8 @@ async def _fetch_candles_for_target_uncached(
     chosen_source_mins = target_bucket_mins
     hit_rate_limit = False
     for api_ver, iv_spec, src_mins, chunk_days, intra_spec in iv_candidates:
-        # Compact 1m fallback window: up to 15 days when resampling into 5m/15m/1H
-        if target_bucket_mins >= 5 and src_mins == 1:
-            eff_days = min(lookback_days, 15)
-        else:
-            eff_days = lookback_days
+        # Full lookback depth for resampling fallbacks (bounded safely by _MAX_HIST_CHUNKS_PER_REQ)
+        eff_days = lookback_days
         h_part, i_part, is_bad_key, saw_rl = await _fetch_for_iv(
             api_ver, iv_spec, chunk_days, intra_spec, eff_days
         )
@@ -5279,6 +5797,10 @@ async def get_live_candles(
     expiry: Optional[str] = Query(None),
     strike: Optional[float] = Query(None),
     instrument_key: Optional[str] = Query(None),
+    before: Optional[str] = Query(None),
+    from_date: Optional[str] = Query(None),
+    to_date: Optional[str] = Query(None),
+    limit: Optional[int] = Query(None, ge=1, le=10000),
     x_upstox_token: Optional[str] = Header(default=None, alias="X-Upstox-Token"),
     x_upstox_session: Optional[str] = Header(default=None, alias="X-Upstox-Session"),
 ):
@@ -5288,6 +5810,11 @@ async def get_live_candles(
     clean_expiry = _validate_expiry_input(expiry)
     resolved_strike = _validate_strike_input(strike)
     explicit_key = _validate_instrument_key_input(instrument_key)
+    clean_before, before_ts = _validate_before_input(before)
+    clean_from_date = _validate_optional_iso_date(from_date, "from_date")
+    clean_to_date = _validate_optional_iso_date(to_date, "to_date")
+    if clean_from_date and clean_to_date and clean_from_date > clean_to_date:
+        raise HTTPException(status_code=400, detail="from_date must be <= to_date")
 
     candles_sem = _get_endpoint_semaphore("candles", 30)
     try:
@@ -5332,11 +5859,14 @@ async def get_live_candles(
 
         meta = resolve_symbol(effective_symbol)
         norm_iv = _normalize_candle_interval(raw_iv)
+        target_lookback_days = _target_lookback_days_for_interval(norm_iv)
+        is_daily_iv = norm_iv in ("1D", "1W", "1M")
+        pagination_key = f"{clean_before or ''}:{clean_from_date or ''}:{clean_to_date or ''}:{limit or ''}"
         feed_scope = f"LIVE:{_token_fingerprint(effective_tok)}" if effective_tok else "FREE"
         api_cache_key = (
             f"{feed_scope}:{meta['symbol']}:{inst_upper}:{norm_iv}:"
             f"{resolved_strike if resolved_strike is not None else ''}:"
-            f"{expiry or ''}:{explicit_key}"
+            f"{expiry or ''}:{explicit_key}:{pagination_key}"
         )
         api_ttl = _get_candle_cache_ttl(norm_iv)
         cached_api_entry = CANDLE_API_RESPONSE_CACHE.get(api_cache_key)
@@ -5354,7 +5884,7 @@ async def get_live_candles(
         is_option_request = inst_upper in ("CE", "PE", "OPT", "OPTION")
 
         async def _build_free_preview_response(fallback_reason_flag: bool) -> Dict[str, Any]:
-            free_cache_key = f"FREE:{meta['symbol']}:{inst_upper}:{norm_iv}:::"
+            free_cache_key = f"FREE:{meta['symbol']}:{inst_upper}:{norm_iv}:::{pagination_key}"
             free_cached = CANDLE_API_RESPONSE_CACHE.get(free_cache_key)
             if (
                 free_cached
@@ -5383,6 +5913,18 @@ async def get_live_candles(
                         fb_used = True
                         break
 
+            used_is_daily = free_used_iv in ("1D", "1W", "1M")
+            source_capped = free_used_iv in ("1m", "3m", "5m", "15m", "30m", "1H", "2H", "4H")
+            paged_bars, page_meta = _apply_candle_pagination(
+                free_candles,
+                before_ts=before_ts,
+                from_date=clean_from_date,
+                to_date=clean_to_date,
+                limit=limit,
+                is_daily=used_is_daily,
+                history_capped_by_source=source_capped,
+                target_lookback_days=_target_lookback_days_for_interval(free_used_iv),
+            )
             free_payload = {
                 "source": ("BHAVCOPY_EOD" if is_bhavcopy_window() else "YAHOO_NSE_DELAYED") if free_candles else "FREE_PREVIEW",
                 "feed_status": "GREEN_DELAYED" if free_candles else "FALLBACK",
@@ -5395,7 +5937,8 @@ async def get_live_candles(
                 "requested_instrument": inst_upper,
                 "fallback_used": fb_used,
                 "cached": False,
-                "candles": free_candles,
+                "candles": paged_bars,
+                **page_meta,
             }
             if free_candles:
                 _set_bounded_cache(
@@ -5404,7 +5947,7 @@ async def get_live_candles(
                     time.monotonic(),
                     {
                         **free_payload,
-                        "candles": [dict(bar) for bar in free_candles],
+                        "candles": [dict(bar) for bar in paged_bars],
                     },
                     ttl_default=900.0,
                     max_entries=MAX_CANDLE_API_RESPONSE_CACHE_ENTRIES,
@@ -5568,7 +6111,13 @@ async def get_live_candles(
 
         try:
             candles = await _fetch_candles_for_target(
-                meta, used_instrument, target_key, norm_iv
+                meta,
+                used_instrument,
+                target_key,
+                norm_iv,
+                before_ts=before_ts,
+                from_date=clean_from_date,
+                to_date_param=clean_to_date,
             )
         except Exception as exc:
             if _is_auth_error(exc):
@@ -5581,13 +6130,18 @@ async def get_live_candles(
                 stale_payload["cached"] = True
                 return stale_payload
             tok_scope = _token_fingerprint(effective_tok)
-            stale_cc = CANDLE_CACHE.get(f"{tok_scope}:{target_key}:{norm_iv}")
+            range_suffix = f":{before_ts or ''}:{clean_from_date or ''}:{clean_to_date or ''}"
+            stale_cc = CANDLE_CACHE.get(f"{tok_scope}:{target_key}:{norm_iv}{range_suffix}")
             if stale_cc and stale_cc[1]:
                 candles = [dict(bar) for bar in stale_cc[1]]
-            elif _is_rate_limit_error(exc):
-                candles = []
             else:
-                raise
+                disk_fallback, _ = await asyncio.to_thread(_disk_cache_load_candles, f"UPSTOX:{target_key}:{norm_iv}")
+                if disk_fallback:
+                    candles = disk_fallback
+                elif _is_rate_limit_error(exc):
+                    candles = []
+                else:
+                    raise
         used_interval = norm_iv
         used_key = target_key
 
@@ -5674,6 +6228,19 @@ async def get_live_candles(
                 f"[API_CANDLES_EMPTY] symbol={meta.get('symbol')} requested_iv={raw_iv} norm_iv={norm_iv} instrument={used_instrument} key={used_key}"
             )
 
+        _, disk_meta_final = await asyncio.to_thread(_disk_cache_load_candles, f"UPSTOX:{used_key}:{used_interval}")
+        used_is_daily = used_interval in ("1D", "1W", "1M")
+        paged_candles, page_meta = _apply_candle_pagination(
+            candles,
+            before_ts=before_ts,
+            from_date=clean_from_date,
+            to_date=clean_to_date,
+            limit=limit,
+            is_daily=used_is_daily,
+            history_capped_by_source=bool(disk_meta_final.get("history_capped")),
+            target_lookback_days=_target_lookback_days_for_interval(used_interval),
+        )
+
         response_payload = {
             "source": "UPSTOX_LIVE",
             "symbol": meta["symbol"],
@@ -5684,16 +6251,17 @@ async def get_live_candles(
             "requested_instrument": inst_upper,
             "fallback_used": fallback_used,
             "cached": False,
-            "candles": candles,
+            "candles": paged_candles,
+            **page_meta,
         }
-        if candles:
+        if paged_candles:
             _set_bounded_cache(
                 CANDLE_API_RESPONSE_CACHE,
                 api_cache_key,
                 time.monotonic(),
                 {
                     **response_payload,
-                    "candles": [dict(bar) for bar in candles],
+                    "candles": [dict(bar) for bar in paged_candles],
                 },
                 ttl_default=900.0,
                 max_entries=MAX_CANDLE_API_RESPONSE_CACHE_ENTRIES,
@@ -7563,6 +8131,173 @@ class PlaceLiveOrdersRequest(BaseModel):
     legs: List[LiveOrderLeg] = Field(..., min_length=1, max_length=20)
 
 
+def _persist_live_order_idempotency(
+    token_fp: str,
+    idem_key: str,
+    status: str,
+    response_payload: Optional[Dict[str, Any]] = None,
+) -> None:
+    try:
+        now_wall = time.time()
+        resp_json = json.dumps(response_payload) if isinstance(response_payload, dict) else None
+        cutoff = now_wall - _LIVE_ORDER_IDEMPOTENCY_TTL_SEC
+        with _CANDLE_DB_LOCK:
+            conn = _get_candle_db_conn()
+            try:
+                conn.execute(
+                    "DELETE FROM live_order_idempotency WHERE updated_at < ?",
+                    (cutoff,),
+                )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO live_order_idempotency
+                    (token_fp, idem_key, status, updated_at, response_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (token_fp, idem_key, status, now_wall, resp_json),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as exc:
+        print(f"[LIVE_ORDER_DB_SAVE_IDEM_ERR] err_type={type(exc).__name__}")
+
+
+def _delete_live_order_idempotency(token_fp: str, idem_key: str) -> None:
+    try:
+        with _CANDLE_DB_LOCK:
+            conn = _get_candle_db_conn()
+            try:
+                conn.execute(
+                    "DELETE FROM live_order_idempotency WHERE token_fp = ? AND idem_key = ?",
+                    (token_fp, idem_key),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as exc:
+        print(f"[LIVE_ORDER_DB_DEL_IDEM_ERR] err_type={type(exc).__name__}")
+
+
+def _persist_live_order_history_batch(
+    token_fp: str,
+    idem_key: str,
+    records: List[Dict[str, Any]],
+) -> None:
+    if not records:
+        return
+    try:
+        now_wall = time.time()
+        rows = [
+            (token_fp, idem_key, now_wall, json.dumps({**item, "idempotency_key": idem_key}))
+            for item in reversed(records)
+        ]
+        with _CANDLE_DB_LOCK:
+            conn = _get_candle_db_conn()
+            try:
+                conn.executemany(
+                    """
+                    INSERT INTO live_order_history (token_fp, idem_key, created_at, record_json)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                conn.execute(
+                    """
+                    DELETE FROM live_order_history
+                    WHERE token_fp = ? AND id NOT IN (
+                        SELECT id FROM live_order_history
+                        WHERE token_fp = ?
+                        ORDER BY id DESC
+                        LIMIT 500
+                    )
+                    """,
+                    (token_fp, token_fp),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as exc:
+        print(f"[LIVE_ORDER_DB_SAVE_HIST_ERR] err_type={type(exc).__name__}")
+
+
+def _load_live_order_state_from_db() -> None:
+    try:
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        cutoff = now_wall - _LIVE_ORDER_IDEMPOTENCY_TTL_SEC
+        with _CANDLE_DB_LOCK:
+            conn = _get_candle_db_conn()
+            try:
+                conn.execute(
+                    "DELETE FROM live_order_idempotency WHERE updated_at < ? OR status = 'IN_FLIGHT'",
+                    (cutoff,),
+                )
+                idem_rows = conn.execute(
+                    """
+                    SELECT token_fp, idem_key, status, updated_at, response_json
+                    FROM live_order_idempotency
+                    ORDER BY updated_at ASC
+                    LIMIT ?
+                    """,
+                    (_MAX_LIVE_IDEMPOTENCY_KEYS,),
+                ).fetchall()
+                hist_fps = conn.execute(
+                    "SELECT DISTINCT token_fp FROM live_order_history"
+                ).fetchall()
+                hist_map: Dict[str, Deque[Dict[str, Any]]] = {}
+                for (fp,) in hist_fps:
+                    rows = conn.execute(
+                        """
+                        SELECT record_json FROM live_order_history
+                        WHERE token_fp = ?
+                        ORDER BY id DESC
+                        LIMIT 500
+                        """,
+                        (fp,),
+                    ).fetchall()
+                    dq: Deque[Dict[str, Any]] = deque(maxlen=500)
+                    for (rec_json,) in rows:
+                        try:
+                            parsed = json.loads(rec_json)
+                            if isinstance(parsed, dict):
+                                dq.append(parsed)
+                        except Exception:
+                            continue
+                    if dq:
+                        hist_map[str(fp)] = dq
+                conn.commit()
+            finally:
+                conn.close()
+
+        loaded_idem: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for fp, idem_key, status, updated_at_wall, resp_json in idem_rows:
+            if not resp_json or status != "COMPLETED":
+                continue
+            try:
+                resp_obj = json.loads(resp_json)
+            except Exception:
+                continue
+            if not isinstance(resp_obj, dict):
+                continue
+            age = max(0.0, now_wall - float(updated_at_wall or now_wall))
+            if age >= _LIVE_ORDER_IDEMPOTENCY_TTL_SEC:
+                continue
+            loaded_idem[(str(fp), str(idem_key))] = {
+                "status": "COMPLETED",
+                "updated_at": now_mono - age,
+                "response": resp_obj,
+            }
+
+        with _LIVE_ORDER_LOCK:
+            _LIVE_ORDER_IDEMPOTENCY.update(loaded_idem)
+            _prune_live_order_idempotency_unlocked(now_mono)
+            for fp, dq in hist_map.items():
+                _LIVE_ORDER_HISTORY[fp] = dq
+    except Exception as exc:
+        print(f"[LIVE_ORDER_DB_LOAD_ERR] err_type={type(exc).__name__}")
+
+
 def _prune_live_order_idempotency_unlocked(now_mono: float) -> None:
     stale_keys = [
         k
@@ -7714,6 +8449,7 @@ async def place_live_orders(
             "status": "IN_FLIGHT",
             "updated_at": now_mono,
         }
+    await asyncio.to_thread(_persist_live_order_idempotency, token_fp, idem_key, "IN_FLIGHT")
 
     try:
         client = await get_http_client()
@@ -7971,17 +8707,38 @@ async def place_live_orders(
             history_dq = _LIVE_ORDER_HISTORY.setdefault(token_fp, deque(maxlen=500))
             for item in reversed(results):
                 history_dq.appendleft({**item, "idempotency_key": idem_key})
+        await asyncio.to_thread(
+            _persist_live_order_idempotency,
+            token_fp,
+            idem_key,
+            "COMPLETED",
+            response_payload,
+        )
+        await asyncio.to_thread(
+            _persist_live_order_history_batch,
+            token_fp,
+            idem_key,
+            results,
+        )
 
         return response_payload
     except HTTPException:
+        removed_in_flight = False
         with _LIVE_ORDER_LOCK:
             rec = _LIVE_ORDER_IDEMPOTENCY.get(idem_cache_key)
             if rec and rec.get("status") == "IN_FLIGHT":
                 _LIVE_ORDER_IDEMPOTENCY.pop(idem_cache_key, None)
+                removed_in_flight = True
+        if removed_in_flight:
+            await asyncio.to_thread(_delete_live_order_idempotency, token_fp, idem_key)
         raise
     except Exception:
+        removed_in_flight = False
         with _LIVE_ORDER_LOCK:
             rec = _LIVE_ORDER_IDEMPOTENCY.get(idem_cache_key)
             if rec and rec.get("status") == "IN_FLIGHT":
                 _LIVE_ORDER_IDEMPOTENCY.pop(idem_cache_key, None)
+                removed_in_flight = True
+        if removed_in_flight:
+            await asyncio.to_thread(_delete_live_order_idempotency, token_fp, idem_key)
         raise
